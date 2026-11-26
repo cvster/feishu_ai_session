@@ -137,6 +137,10 @@ export class WorkerClient {
     if (health.capabilities && !health.capabilities.models) this.unsupported();
     return this.request(`/models?cwd=${encodeURIComponent(cwd ?? '')}`, undefined, 60_000);
   }
+  async setSessionModel(nativeId: string, model: string): Promise<void> {
+    await this.health();
+    await this.request(`/sessions/${encodeURIComponent(nativeId)}/model`, { model }, 60_000);
+  }
   async readReasoning(nativeId: string, cwd?: string): Promise<import('./reasoning').ReasoningSelection> {
     if (!(await this.capabilities())?.reasoningMapping) throw new WorkerRequestError(501, 'worker 尚未升级统一推理档位', false, 'unsupported-operation');
     return this.request(`/sessions/${encodeURIComponent(nativeId)}/reasoning?cwd=${encodeURIComponent(cwd ?? '')}`, undefined, 60_000);

@@ -2,7 +2,7 @@ import { nativeSessionFields, nativeSessionId } from '../tools/definitions';
 import { isToolId, toolDefinition, type ToolId } from '../tools/definitions';
 import { controlsForTool, routeCommandContext } from '../tools/context';
 import type { ToolRegistry } from '../tools/types';
-import { isPersonalWorkgroup, PersonalBindingConflict, type ToolBindingStore } from '../tools/bindings';
+import { isPersonalWorkgroup, PersonalBindingConflict, type ToolBinding, type ToolBindingStore } from '../tools/bindings';
 import type { CopiedSessionSource } from '../tools/bindings';
 import { currentCopySource, readCopiedSession, sessionCopyChoice, showSessionCopyMenu } from './session-copy';
 import { DurableAgentAdapter } from '../worker/adapter';
@@ -2776,6 +2776,10 @@ async function handleConfig(args: string, ctx: CommandContext): Promise<void> {
   }
 }
 
+function isExistingCodexSession(binding: ToolBinding | undefined): binding is ToolBinding & { nativeId: string } {
+  return binding?.toolId === 'codex' && !!binding.nativeId && binding.nativeCreated !== false;
+}
+
 async function showConfigForm(ctx: CommandContext,
   { modelPage = 0, preview = false, updateForm = false, refreshModels = false }: { modelPage?: number; preview?: boolean; updateForm?: boolean; refreshModels?: boolean } = {},
 ): Promise<void> {
@@ -2791,7 +2795,12 @@ async function showConfigForm(ctx: CommandContext,
   const ms = getRunIdleTimeoutMs(ctx.controls.cfg);
   const access = ctx.controls.profileConfig.access;
   const draft = preview || updateForm ? ctx.formValue ?? {} : {};
-  const selectedModel = normalizeModelSelection(ctx.controls.profileConfig.agentKind, String(draft.model ?? ctx.controls.cfg.preferences?.model ?? DEFAULT_MODEL));
+  const settingsScope = ctx.controls.toolBindings?.settingsScope(ctx.scope);
+  const binding = settingsScope ? ctx.controls.toolBindings?.get(settingsScope) : undefined;
+  const sessionModel = isExistingCodexSession(binding);
+  const selectedModel = normalizeModelSelection(ctx.controls.profileConfig.agentKind, String(
+    sessionModel ? draft.session_model ?? DEFAULT_MODEL : draft.model ?? ctx.controls.cfg.preferences?.model ?? DEFAULT_MODEL,
+  ));
   const cwd = effectiveWorkspaceCwd(ctx);
   const tool = ctx.controls.toolRegistry?.find(ctx.controls.profileConfig.agentKind);
   const profileDir = commandProfilePaths(ctx).profileDir;
@@ -2801,8 +2810,6 @@ async function showConfigForm(ctx: CommandContext,
   let selectedEffort = normalizeReasoningEffort(ctx.controls.profileConfig.agentKind,
     String(draft.reasoning_effort ?? ctx.controls.cfg.preferences?.reasoningEffort ?? ''));
   let reasoningNotice: string | undefined;
-  const settingsScope = ctx.controls.toolBindings?.settingsScope(ctx.scope);
-  const binding = settingsScope ? ctx.controls.toolBindings?.get(settingsScope) : undefined;
   if (refreshModels && !preview && binding?.nativeId && binding.nativeCreated !== false &&
       (!binding.reasoningEffort || binding.reasoningEffort === DEFAULT_REASONING) && ctx.agent.readReasoning) {
     try {
@@ -2817,7 +2824,7 @@ async function showConfigForm(ctx: CommandContext,
     } catch { reasoningNotice = '暂时无法读取原会话档位，初始选择高；保存后按所选模型自动适配。'; }
   }
   const card = configFormCard({
-    modelOptions: modelChoices.options, modelPage, unpagedModels: ctx.fromWeb,
+    modelOptions: modelChoices.options, modelPage, unpagedModels: ctx.fromWeb, sessionModel,
     agentKind: ctx.controls.profileConfig.agentKind,
     model: selectedModel,
     reasoningEffort: selectedEffort, reasoningNotice,
@@ -2887,12 +2894,15 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       : getMessageReplyMode(ctx.controls.cfg);
   const rawTools = String(fv.show_tool_calls ?? '').trim();
   const showToolCalls = rawTools === 'show' ? true : rawTools === 'hide' ? false : getShowToolCalls(ctx.controls.cfg);
-  // Parse the model picker. Unexpected / empty values keep the current
-  // selection. Store `undefined` for the "default" sentinel to keep config
-  // tidy (resolveModelArg treats both the same way).
   const agentKind = ctx.controls.profileConfig.agentKind;
-  const rawModel = String(fv.model ?? '').trim();
-  const modelSelection = normalizeModelSelection(agentKind, rawModel || ctx.controls.cfg.preferences?.model);
+  const settingsScope = ctx.controls.toolBindings?.settingsScope(ctx.scope);
+  const binding = settingsScope ? ctx.controls.toolBindings?.get(settingsScope) : undefined;
+  const codexSession = isExistingCodexSession(binding) ? binding : undefined;
+  // Older forms preselected a bridge model. Only the native-session picker
+  // starts with "keep current" and can explicitly change the native model.
+  const rawModel = String((codexSession ? fv.session_model : fv.model) ?? '').trim();
+  const modelSelection = normalizeModelSelection(agentKind,
+    rawModel || (codexSession ? DEFAULT_MODEL : ctx.controls.cfg.preferences?.model));
   const model = modelSelection === DEFAULT_MODEL ? undefined : modelSelection;
   const rawReasoningEffort = String(fv.reasoning_effort ?? '').trim();
   const reasoningEffort = normalizeReasoningEffort(agentKind, rawReasoningEffort || ctx.controls.cfg.preferences?.reasoningEffort);
@@ -2980,6 +2990,7 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
     let modelOptions: import('../agent/models').ModelOption[] | undefined;
     let failureStep = 'config.save';
     let larkCliPolicyApplied = false;
+    let nativeModelUpdated = false;
     try {
       if (rawReasoningEffort && rawReasoningEffort !== DEFAULT_REASONING &&
           !UNIFIED_REASONING.includes(rawReasoningEffort as typeof UNIFIED_REASONING[number])) {
@@ -3005,6 +3016,17 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
         larkCliPolicyApplied = true;
         failureStep = 'config.save';
       }
+      if (codexSession && model) {
+        failureStep = 'config.session-model';
+        const current = ctx.controls.toolBindings?.get(ctx.scope);
+        if (!(ctx.agent instanceof DurableAgentAdapter) || ctx.agent.client.sourceId !== codexSession.sourceId ||
+            (current?.linkedSource?.nativeId ?? current?.nativeId) !== codexSession.nativeId) {
+          throw new Error('Codex 会话关联已变化或执行服务不可用');
+        }
+        await ctx.agent.client.setSessionModel(codexSession.nativeId, model);
+        nativeModelUpdated = true;
+        failureStep = 'config.save';
+      }
       await savePreferencesConfig(ctx, nextPreferences, requireMentionInGroup, larkCliIdentity);
     } catch (err) {
       let rollbackFailed = false;
@@ -3024,7 +3046,10 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       await showResultCardInPlace(
         ctx,
         formMsgId,
-        configFailedCard(configFailureMessage(failureStep, rollbackFailed, larkCliPolicyApplied)),
+        configFailedCard(
+          (nativeModelUpdated ? 'Codex 会话模型已切换。' : '') +
+          configFailureMessage(failureStep, rollbackFailed, larkCliPolicyApplied, nativeModelUpdated),
+        ),
       );
       return;
     }
@@ -3048,6 +3073,7 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       configSavedCard({
         agentKind,
         model: modelSelection,
+        sessionModel: !!codexSession,
         modelOptions,
         reasoningEffort: reasoningEffort ?? DEFAULT_REASONING,
         messageReply,
@@ -3126,7 +3152,7 @@ async function promptGroupMsgScopeIfMissing(ctx: CommandContext): Promise<void> 
   );
 }
 
-function configFailureMessage(step: string, rollbackFailed: boolean, larkCliPolicyApplied: boolean): string {
+function configFailureMessage(step: string, rollbackFailed: boolean, larkCliPolicyApplied: boolean, nativeModelUpdated: boolean): string {
   if (rollbackFailed) {
     return '保存失败，且 lark-cli 身份策略回滚失败。请执行 /status 检查当前状态。';
   }
@@ -3136,7 +3162,8 @@ function configFailureMessage(step: string, rollbackFailed: boolean, larkCliPoli
   if (step === 'config.lark-cli-policy') {
     return 'lark-cli 身份策略未生效，未做任何修改。';
   }
-  return '配置未写入，未做任何修改。';
+  if (step === 'config.session-model') return '未能确认 Codex 模型切换，请在 Codex 中查看当前模型后重试。';
+  return nativeModelUpdated ? '其他偏好未保存，请重新打开设置确认当前状态。' : '配置未写入，未做任何修改。';
 }
 
 function commandProfilePaths(ctx: CommandContext) {
@@ -3205,7 +3232,11 @@ async function savePreferencesConfig(
     const settingsScope = ctx.controls.toolBindings!.settingsScope(ctx.scope);
     if (!settingsScope) throw new Error('无法唯一确定原工作群，请在原工具会话中设置模型。');
     const settings = ctx.controls.toolBindings!.get(settingsScope)!;
-    ctx.controls.toolBindings!.set(settingsScope, { ...settings, model: preferences.model ?? 'default', reasoningEffort: preferences.reasoningEffort });
+    ctx.controls.toolBindings!.set(settingsScope, {
+      ...settings,
+      ...(!isExistingCodexSession(settings) ? { model: preferences.model ?? DEFAULT_MODEL } : {}),
+      reasoningEffort: preferences.reasoningEffort,
+    });
     await ctx.controls.toolBindings!.flush();
     const base = await loadRootConfig(ctx.controls.configPath);
     const original = base?.profiles[ctx.controls.profile]?.preferences;

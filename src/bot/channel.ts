@@ -1365,20 +1365,14 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     }
   }
 
-  // Detect a model switch since this scope's last run. When resuming an
-  // existing conversation the transcript still claims the old model, so tell
-  // the (now-switched) agent its model changed — otherwise it keeps echoing
-  // the previously-announced model. Only fires when a prior model was seen
-  // for this scope (never on the first run) and the selection actually
-  // changed. `model` (the `--model` value, or undefined for the tool default)
-  // is the single value this run uses: the scope's own choice, else the
-  // console default, and it is reused below to log requested-vs-actual.
+  // Tools with a bridge-managed model can retain the previous model's name
+  // in their transcript. Codex reports its execution model from the native turn.
   const agentKind = controls.profileConfig.agentKind;
   const model = effectiveModel(controls, agentKind, scope);
   const modelSelection = model ?? DEFAULT_MODEL;
   const prevModel = lastRunModelByScope.get(scope);
-  const modelSwitched = prevModel !== undefined && prevModel !== modelSelection;
-  lastRunModelByScope.set(scope, modelSelection);
+  const modelSwitched = agentKind !== 'codex' && prevModel !== undefined && prevModel !== modelSelection;
+  if (agentKind !== 'codex') lastRunModelByScope.set(scope, modelSelection);
   const extraInstructions = modelSwitched
     ? [
         `用户刚把本会话使用的模型切换为「${modelLabel(agentKind, modelSelection)}」。` +

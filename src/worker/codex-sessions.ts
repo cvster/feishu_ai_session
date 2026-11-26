@@ -133,6 +133,11 @@ export function createCodexWorkerSessions(options: CodexThreadReaderOptions, sou
     history: id => exportWorkerHistory(provider, id), rename: (id, name) => provider.rename(id, name), archive: id => provider.archive(id),
     fork: async id => { if (!agent.forkThread) throw new WorkerApiError(501, 'Fork unsupported', 'unsupported-operation');
       const row = await agent.forkThread(id); return { nativeId: row.threadId, name: row.name, cwd: row.cwd }; },
+    async setModel(id, model) {
+      if ((await reader.listArchivedThreadIds()).includes(id))
+        throw new WorkerApiError(409, 'Session is archived', 'conflict');
+      await reader.updateThreadSettings(id, { model });
+    },
     async answer(id: string, questionId: string, answers: CodexInputAnswers) {
       const question = (await questions(id)).find(q => q.id === questionId);
       if (!question?.available) throw new WorkerApiError(409, 'Question is stale, unavailable or already submitted', 'conflict');

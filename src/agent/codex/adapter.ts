@@ -175,7 +175,6 @@ export class CodexAdapter implements AgentAdapter {
       prompt: opts.prompt,
       clientUserMessageId: codexBridgeClientMessageId(opts.runId),
       images: opts.images,
-      model: opts.model,
       reasoningEffort: opts.reasoningEffort,
       ...(this.appServerRemote ? { remote: this.appServerRemote } : {}),
       ...(this.appServerRemoteTokenEnv ? { remoteTokenEnv: this.appServerRemoteTokenEnv } : {}),

@@ -136,6 +136,11 @@ export async function startWorkerServer(options: WorkerServerOptions) {
           if(init?.type==='system'){runOptions={...runOptions,initialSessionId:undefined,...(init.threadId?{threadId:init.threadId}:{sessionId:init.sessionId})};break;}
         }
       }
+      // Pending jobs written by older bridges may have copied a default model.
+      const existingCodexThread = options.agent.id === 'codex' && !!runOptions.threadId;
+      if (existingCodexThread && runOptions.model) {
+        runOptions = { ...runOptions, model: undefined };
+      }
       observedNative=runOptions.threadId??runOptions.sessionId??runOptions.initialSessionId;
       if(observedNative)nativeLeases.add(observedNative);
       await options.agent.prepareRun?.(runOptions);
@@ -147,7 +152,7 @@ export async function startWorkerServer(options: WorkerServerOptions) {
       options.agent.setBotIdentity?.(job.botIdentity ?? { openId: '' });
       run = options.agent.run({ ...runOptions, runId: job.id, reasoningEffort: reasoning.nativeEffort }); runs.set(job.id, run);
       await store.append(job.id, { type: 'system', requestedReasoningEffort: reasoning.requested,
-        reasoningEffort: reasoning.nativeEffort ?? 'unavailable', ...(reasoning.model ? { model: reasoning.model } : {}) });
+        reasoningEffort: reasoning.nativeEffort ?? 'unavailable', ...(!existingCodexThread && reasoning.model ? { model: reasoning.model } : {}) });
       if (run.checkLiveness && run.detach) {
         const check = async () => {
           if (checkingLiveness || runs.get(job.id) !== run || terminal || recoveryEvent || closing || stopped.has(job.id) || timeout) return;

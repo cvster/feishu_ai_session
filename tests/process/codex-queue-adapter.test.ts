@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createCodexQueueRun } from '../../src/agent/codex/queue.js';
 import { CodexAdapter } from '../../src/agent/codex/adapter.js';
+import { CodexThreadReader } from '../../src/session/codex-thread-reader.js';
 import type { AgentEvent } from '../../src/agent/types.js';
 
 describe('CodexAdapter native queue mode', () => {
@@ -133,28 +134,27 @@ describe('CodexAdapter native queue mode', () => {
     ]);
   });
 
-  it('updates the shared writer before queueing and reports actual model and effort', async () => {
+  it('keeps the desktop model when a queued request still carries a bridge model', async () => {
     const fake = await createQueueCodex();
     cleanup.push(fake.dir);
-    const run = createCodexQueueRun({
-      runId: 'queue-model-change', binary: fake.path, profileStateDir: fake.dir,
-      inheritCodexHome: true, cwd: fake.dir, sandbox: 'workspace-write',
-      prompt: 'use the selected model', threadId: 'thread-existing',
-      clientUserMessageId: 'lark-channel-bridge:queue-model-change',
-      model: 'gpt-6-sol', reasoningEffort: 'high', remote: 'unix://',
+    await writeFile(join(fake.dir, 'native-model.txt'), 'gpt-6.2-sol');
+    const run = new CodexAdapter({ binary: fake.path, profileStateDir: fake.dir, appServerRemote: 'unix://' }).run({
+      runId: 'queue-existing-model', cwd: fake.dir, sandbox: 'workspace-write',
+      prompt: 'continue from Feishu', threadId: 'thread-existing',
+      model: 'gpt-6.1-sol', reasoningEffort: 'high',
     });
     const events = await collect(run.events);
     expect(events.filter((event) => event.type === 'system')).toEqual([
       { type: 'system', threadId: 'thread-existing', cwd: fake.dir },
-      { type: 'system', threadId: 'thread-existing', model: 'gpt-6-sol', reasoningEffort: 'high' },
+      { type: 'system', threadId: 'thread-existing', model: 'gpt-6.2-sol', reasoningEffort: 'high' },
       { type: 'system', threadId: 'thread-existing', turnId: 'turn-queued' },
     ]);
     expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
     expect(JSON.parse(await readFile(join(fake.dir, 'settings.json'), 'utf8'))).toEqual({
-      threadId: 'thread-existing', model: 'gpt-6-sol', effort: 'high',
-      cwd: fake.dir, approvalPolicy: 'never',
+      threadId: 'thread-existing', effort: 'high', cwd: fake.dir, approvalPolicy: 'never',
       sandboxPolicy: { type: 'workspaceWrite', writableRoots: [fake.dir], networkAccess: false },
     });
+    expect(JSON.parse(await readFile(join(fake.dir, 'state.json'), 'utf8')).args).not.toContain('--model');
   });
 
   it('returns the durable answer when the shared writer index omits a completed execution', async () => {
@@ -192,20 +192,16 @@ describe('CodexAdapter native queue mode', () => {
     } finally { await run.detach!(); }
   });
 
-  it('does not queue when the writer rejects the selected model', async () => {
+  it('surfaces a rejected explicit model change from the shared writer', async () => {
     const fake = await createQueueCodex();
     cleanup.push(fake.dir);
-    const run = createCodexQueueRun({
-      runId: 'queue-invalid-model', binary: fake.path, profileStateDir: fake.dir,
-      inheritCodexHome: true, cwd: fake.dir, sandbox: 'workspace-write',
-      prompt: 'must not run with the old model', threadId: 'thread-existing',
-      clientUserMessageId: 'lark-channel-bridge:queue-invalid-model',
-      model: 'unsupported-model', remote: 'unix://',
-    });
-    expect(await collect(run.events)).toEqual([
-      expect.objectContaining({ type: 'error', message: expect.stringContaining('model unavailable') }),
-    ]);
-    await expect(readFile(join(fake.dir, 'state.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    const reader = new CodexThreadReader({ binary: fake.path, profileStateDir: fake.dir,
+      sharedServer: true, passive: true, remote: 'unix://' });
+    try {
+      await expect(reader.updateThreadSettings('thread-existing', { model: 'unsupported-model' }))
+        .rejects.toThrow('model unavailable');
+      await expect(readFile(join(fake.dir, 'state.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally { await reader.stop(); }
   });
 
   it('loads a dormant thread only inside the shared daemon before updating settings', async () => {
@@ -216,7 +212,7 @@ describe('CodexAdapter native queue mode', () => {
       inheritCodexHome: true, cwd: fake.dir, sandbox: 'workspace-write',
       prompt: 'continue dormant thread', threadId: 'thread-existing',
       clientUserMessageId: 'lark-channel-bridge:queue-dormant',
-      model: 'gpt-6-sol', reasoningEffort: 'high', remote: 'unix://',
+      reasoningEffort: 'high', remote: 'unix://',
     });
     expect((await collect(run.events)).at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
     expect(await readFile(join(fake.dir, 'resumed.txt'), 'utf8')).toBe('proxy');
@@ -367,6 +363,7 @@ const { WebSocketServer } = WebSocket;
 const args = process.argv.slice(2);
 const statePath = ${JSON.stringify(statePath)};
 const rolloutPath = ${JSON.stringify(join(dir, 'rollout.jsonl'))};
+const nativeModelPath = ${JSON.stringify(join(dir, 'native-model.txt'))};
 const settingsPath = ${JSON.stringify(join(dir, 'settings.json'))};
 const creatorLease = ${JSON.stringify(join(dir, 'creator-lease'))};
 let ownsCreatorLease = false;
@@ -384,14 +381,15 @@ if (args[0] === 'queue') {
   if (existsSync(creatorLease)) { console.error('thread thread-existing already has an active writer'); process.exit(9); }
   if (existsSync(${JSON.stringify(join(dir, 'started.txt'))}) && !existsSync(${JSON.stringify(join(dir, 'materialized.txt'))})) process.exit(7);
   const prompt = args[args.indexOf('--message') + 1];
-  writeFileSync(statePath, JSON.stringify({ prompt }));
+  writeFileSync(statePath, JSON.stringify({ prompt, args }));
   writeFileSync(rolloutPath, ${JSON.stringify(turnStatus)} === 'missing-queue' ? '' : JSON.stringify({
     type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-queued' }
   }) + '\\n');
   if (existsSync(settingsPath) && ${JSON.stringify(turnStatus)} !== 'missing-queue') {
     const settings = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    const model = existsSync(nativeModelPath) ? readFileSync(nativeModelPath, 'utf8') : undefined;
     appendFileSync(rolloutPath, JSON.stringify({
-      type: 'turn_context', payload: { turn_id: 'turn-queued', model: settings.model, effort: settings.effort }
+      type: 'turn_context', payload: { turn_id: 'turn-queued', model, effort: settings.effort }
     }) + '\\n');
   }
   if (${JSON.stringify(turnStatus)} === 'stale-projection') {
@@ -439,6 +437,7 @@ function handle(req) {
       send({ id: req.id, error: { code: -32600, message: 'model unavailable' } });
       return;
     }
+    if (req.params.model) writeFileSync(nativeModelPath, req.params.model);
     writeFileSync(settingsPath, JSON.stringify(req.params));
     send({ id: req.id, result: {} });
     return;

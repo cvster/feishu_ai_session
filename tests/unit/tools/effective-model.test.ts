@@ -34,18 +34,18 @@ it('falls back to the console default only when the scope has no choice of its o
   expect(effectiveModel(controls, 'codex', 'oc_a')).toBe('p/group');
 });
 
-it('gives a shared group and its source group the same model every round', async () => {
+it('omits a model override for existing Codex sessions and their shared routes', async () => {
   const { bindings, defaults, controls } = await setup();
   await defaults.set('codex', 'p/console');
   const source = { toolId: 'codex' as const, sourceId: 's1', nativeId: 'native' };
   bindings.set('oc_source', { ...source, name: 'AA-source' });
   bindings.set('oc_aux', { ...source, linkedSource: source, nativeCreated: true });
   bindings.linkAuxiliary('oc_shared', 'oc_aux');
-  expect(effectiveModel(controls, 'codex', 'oc_source')).toBe('p/console');
-  expect(effectiveModel(controls, 'codex', 'oc_shared')).toBe('p/console');
+  expect(effectiveModel(controls, 'codex', 'oc_source')).toBeUndefined();
+  expect(effectiveModel(controls, 'codex', 'oc_shared')).toBeUndefined();
   bindings.set('oc_source', { ...source, model: 'p/group' });
-  expect(effectiveModel(controls, 'codex', 'oc_source')).toBe('p/group');
-  expect(effectiveModel(controls, 'codex', 'oc_shared')).toBe('p/group');
+  expect(effectiveModel(controls, 'codex', 'oc_source')).toBeUndefined();
+  expect(effectiveModel(controls, 'codex', 'oc_shared')).toBeUndefined();
 });
 
 it('leaves a session imported from elsewhere on whatever model it already uses', async () => {

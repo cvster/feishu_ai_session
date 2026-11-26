@@ -39,3 +39,17 @@ it('initializes an existing session from its native setting and a new session at
   await vi.waitFor(async()=>expect((await h.client.snapshot(fresh.id)).job.status).toBe('completed'));
   expect(h.calls[1]?.reasoningEffort).toBe('high');
 });
+
+it('dispatches existing Codex jobs with a stale model even when the model is unavailable', async () => {
+  const h = await fixture('codex');
+  Object.assign(h.raw, { listModels: async () => [{ value: 'gpt-6.2-sol', label: 'GPT 6.2 Sol', isDefault: true }] });
+  const job = await h.client.submit({ requestKey: 'stale-model',
+    options: { ...h.options, initialSessionId: undefined, threadId: 'native', model: 'gpt-6.1-sol' } });
+  await vi.waitFor(() => expect(h.calls).toHaveLength(1));
+  expect(h.calls[0]).toMatchObject({ threadId: 'native', model: undefined });
+  h.finish();
+  await vi.waitFor(async () => expect((await h.client.snapshot(job.id)).job.status).toBe('completed'));
+  expect((await h.client.snapshot(job.id)).events.some(row =>
+    row.event.type === 'system' && row.event.model !== undefined,
+  )).toBe(false);
+});

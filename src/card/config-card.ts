@@ -9,6 +9,7 @@ export interface ConfigFormOpts {
   agentKind: AgentKind;
   /** Current native model ID or the default sentinel. */
   model: string;
+  sessionModel?: boolean;
   modelNotice?: string;
   modelOptions?: ModelOption[];
   modelPage?: number;
@@ -89,7 +90,9 @@ export function configFormCard(opts: ConfigFormOpts): object {
         {
           tag: 'form', name: 'config_form', elements: [
             label('模型'),
-            select('model', opts.model, modelOptions),
+            select(opts.sessionModel ? 'session_model' : 'model', opts.model, modelOptions.map(model =>
+              opts.sessionModel && model.value === 'default' ? { ...model, label: '沿用会话当前模型' } : model,
+            )),
             label('推理强度'),
             select('reasoning_effort', effort, effortOptions),
             { tag: 'markdown', content: opts.reasoningNotice ?? '按所选模型自动适配档位，回复显示实际执行档位。新会话默认高。' },
@@ -124,10 +127,12 @@ export function configFormCard(opts: ConfigFormOpts): object {
 }
 
 export function configSavedCard(opts: ConfigFormOpts): object {
+  const model = opts.sessionModel && opts.model === 'default'
+    ? '沿用会话当前模型' : modelLabel(opts.agentKind, opts.model, opts.modelOptions);
   return {
     schema: '2.0', config: { summary: { content: '偏好已保存' } },
     body: { elements: [
-      { tag: 'markdown', content: `✅ **偏好已保存**\n${modelLabel(opts.agentKind, opts.model, opts.modelOptions)} · ${normalizeReasoningEffort(opts.agentKind, opts.reasoningEffort)}\n下次请求生效。` },
+      { tag: 'markdown', content: `✅ **偏好已保存**\n${model} · ${normalizeReasoningEffort(opts.agentKind, opts.reasoningEffort)}\n下次请求生效。` },
       { tag: 'button', text: { tag: 'plain_text', content: '返回控制台' },
         behaviors: [{ type: 'callback', value: { cmd: 'panel' } }] },
     ] },

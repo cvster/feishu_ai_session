@@ -1,6 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AgentAdapter } from '../agent/types';
 import type { WorkerCapabilities, WorkerErrorCode, WorkerSessionService } from './protocol';
+import { DEFAULT_MODEL } from '../agent/models';
+import { isStorableModel } from '../agent/defaults';
 import { readReasoningSelection } from './reasoning';
 
 export class WorkerApiError extends Error {
@@ -72,7 +74,7 @@ export async function handleWorkerToolRequest(req: IncomingMessage, res: ServerR
     const sessions = await api.exclusive(() => api.sessions!.list());
     reply(res, sessions); return true;
   }
-  const match = /^\/sessions\/([^/]+)\/(history|conversation|questions|answer|rename|archive|fork|turn-stop|reasoning)$/.exec(url.pathname);
+  const match = /^\/sessions\/([^/]+)\/(history|conversation|questions|answer|rename|archive|fork|turn-stop|reasoning|model)$/.exec(url.pathname);
   const legacyRename = url.pathname === '/session-name';
   const legacyStop = url.pathname === '/native-turn-stop';
   if (!match && !legacyRename && !legacyStop) return false;
@@ -140,6 +142,14 @@ export async function handleWorkerToolRequest(req: IncomingMessage, res: ServerR
       if (api.sessions?.rename) await api.sessions.rename(nativeId, name, cwd);
       else await api.agent.renameSession!(nativeId, name, cwd!);
     });
+    reply(res, { ok: true }); return true;
+  }
+  if (action === 'model') {
+    if (!api.sessions?.setModel) unsupported();
+    const model = value.model;
+    if (!isStorableModel(model) || model === DEFAULT_MODEL)
+      throw new WorkerApiError(400, 'Invalid model', 'invalid-request');
+    await api.exclusive(() => api.sessions!.setModel!(nativeId, model));
     reply(res, { ok: true }); return true;
   }
   if (action === 'archive') {

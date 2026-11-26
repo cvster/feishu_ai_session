@@ -652,9 +652,10 @@ export class PersonalSessionService {
         if (shared && this.deps.controls.auxiliaryApprovals) state = await this.deps.controls.auxiliaryApprovals.review(job.options.delivery!.scope, job.id, job.options.delivery!.replyTo, state);
         if (shared && !scopes.has(sharedJobPersonalScope(this.deps.controls, this.deps.catalog, job)??'')) continue;
         const terminal = { accepted: 'running', running: 'running', completed: 'done', failed: 'error', interrupted: 'interrupted', unknown: state.terminal }[job.status] as RunState['terminal'];
+        const requestedModel = session.toolId === 'codex' && job.options.threadId ? undefined : job.options.model;
         const statusState: RunState = { ...state, terminal, runtime: view.state.runtime,
-          execution: state.execution || view.state.execution || job.options.model || job.options.reasoningEffort
-            ? { ...(job.options.model ? { model: job.options.model } : {}),
+          execution: state.execution || view.state.execution || requestedModel || job.options.reasoningEffort
+            ? { ...(requestedModel ? { model: requestedModel } : {}),
                 ...(job.options.reasoningEffort ? { requestedReasoningEffort: job.options.reasoningEffort } : {}),
                 ...view.state.execution, ...state.execution } : undefined };
         turns.push({ id: 'job:' + job.id, input, answer: answer(state), status,

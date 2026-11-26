@@ -50,6 +50,7 @@ export interface WorkerSessionService {
   listAuthoritative?: boolean;
   history(nativeId: string): Promise<WorkerSessionHistory | undefined>;
   rename?(nativeId: string, name: string, cwd?: string): Promise<void>;
+  setModel?(nativeId: string, model: string): Promise<void>;
   archive?(nativeId: string): Promise<void>;
   archiveEffect?: 'delete';
   fork?(nativeId: string): Promise<{ nativeId: string; name: string; cwd: string }>;

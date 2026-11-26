@@ -41,7 +41,6 @@ interface QueueRunOptions {
   threadId: string;
   prompt: string;
   images?: readonly string[];
-  model?: string;
   reasoningEffort?: string;
   clientUserMessageId: string;
   remote?: string;
@@ -120,17 +119,15 @@ export function createCodexQueueRun(options: QueueRunOptions): AgentRun {
       // the actual writer before adding input; never resume a competing server.
       if (sharedEndpointAvailable) {
         await settingsClient.updateThreadSettings(options.threadId, {
-          model: options.model,
           reasoningEffort: options.reasoningEffort,
           cwd: options.cwd,
           sandbox: options.sandbox,
         });
         log.info('agent', 'queue-settings-updated', {
           threadId: options.threadId,
-          model: options.model,
           reasoningEffort: options.reasoningEffort,
         });
-      } else if (options.model || options.reasoningEffort) {
+      } else if (options.reasoningEffort) {
         log.warn('agent', 'queue-settings-unavailable', {
           threadId: options.threadId,
           message: 'No shared Codex endpoint; queued input will use the writer’s current model and effort',
@@ -386,7 +383,6 @@ async function submitCli(
     prompt: options.prompt,
     remote,
     ...(options.remoteTokenEnv ? { remoteTokenEnv: options.remoteTokenEnv } : {}),
-    model: options.model,
     reasoningEffort: options.reasoningEffort,
   });
   const queued = await runQueueCommand(options, queueArgs, onChild);

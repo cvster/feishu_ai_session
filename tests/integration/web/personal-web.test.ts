@@ -48,6 +48,7 @@ async function harness(tool: 'codex' | 'zcode' | 'kilo' | 'claude' | 'dsh' | 'pi
     createdAtMs: 10, state: reduce(reduce(initialState, { type: 'text', delta: '原生回答' }), { type: 'done', terminationReason: 'normal' }) }] };
   const copies: typeof native[] = [];
   const provider = { archiveEffect, listAuthoritative: authoritative, list: vi.fn(async () => archiveEffect === 'delete' && native.archived ? copies : [native, ...copies]), nativeNames: true, conversation: vi.fn(async () => conversation),
+    setModel: vi.fn(async (_id: string, _model: string) => {}),
     history: async () => undefined, rename: vi.fn(async (id: string, name: string) => { const session = [native, ...copies].find(row => row.nativeId === id); if (!session) throw Error('missing session'); session.name = name; }), archive: vi.fn(async () => { native.archived = true; }),
     fork: vi.fn(async () => { const copy = { ...native, nativeId: 'native-fork', name: 'AA-web（分叉）' }; copies.push(copy); return copy; }) };
   const h = await fixture(tool, provider);
@@ -943,7 +944,7 @@ it.each(['codex', 'claude', 'zcode', 'kilo', 'dsh', 'pi'] as const)('runs Web co
   expect(effort).toMatchObject({value:'high',options:expect.arrayContaining(['low','medium','high','xhigh','max','ultra'].map(value=>expect.objectContaining({value})))});
   const save = settings.find(e => e.kind === 'button' && e.text === '保存')!; if (save.kind !== 'button') throw Error('save');
   const result = await act(save.action, { ...form, max_concurrent_runs: '7' });
-  expect(JSON.stringify(result)).toContain('偏好已保存'); expect(h.bindings.get('oc_group')?.model).toBe('default');
+  expect(JSON.stringify(result)).toContain('偏好已保存'); expect(h.bindings.get('oc_group')?.model).toBe(tool === 'codex' ? undefined : 'default');
   expect(JSON.parse(await readFile(h.controls.configPath, 'utf8')).profiles.test.preferences.maxConcurrentRuns).toBe(7);
   expect(await act(save.action, { ...form, max_concurrent_runs: '7' })).toEqual(result);
   expect((await h.request('/api/sessions/' + id + '/control', { action: save.action, values: { ...form, model: 'injected-model' } })).status).toBe(400);
@@ -1629,9 +1630,45 @@ it.each(['codex', 'claude', 'zcode', 'kilo', 'dsh', 'pi'] as const)('loads inlin
   expect(save).toBeDefined(); expect(refresh).toBeDefined();
   expect(elements.find(e => e.kind === 'select' && e.name === 'reasoning_effort')).toBeDefined();
   if (refresh.kind !== 'button') throw Error('refresh');
-  const refreshed = await h.request('/api/sessions/' + id + '/control', { action: refresh.action, values: { model: 'default', reasoning_effort: 'high' } });
-  expect(refreshed.status).toBe(200); expect(flatten((await refreshed.json() as WebControlResult).elements).some(e => e.kind === 'select' && e.name === 'model')).toBe(true);
+  const field = tool === 'codex' ? 'session_model' : 'model';
+  const refreshed = await h.request('/api/sessions/' + id + '/control', { action: refresh.action, values: { [field]: 'default', reasoning_effort: 'high' } });
+  expect(refreshed.status).toBe(200);
+  expect(flatten((await refreshed.json() as WebControlResult).elements)).toContainEqual(expect.objectContaining({ kind: 'select', name: field }));
+  expect(h.provider.setModel).not.toHaveBeenCalled();
   expect(h.send).not.toHaveBeenCalled(); expect(h.calls).toHaveLength(0);
+});
+
+it('writes the Codex model only when an existing session explicitly selects one', async () => {
+  const h = await harness('codex');
+  h.bindings.set('oc_group', { ...h.bindings.get('oc_group')!, model: 'gpt-6.1-sol' });
+  vi.spyOn(h.client, 'models').mockResolvedValue([{ value: 'gpt-6.1-sol', label: 'GPT 6.1 Sol' }]);
+  const id = (await h.service.list())[0]!.id;
+  const open = async () => {
+    const initial = flatten((await h.service.control(id, 'config')).elements);
+    const refresh = initial.find(e => e.kind === 'button' && e.command === 'config.models.0');
+    if (refresh?.kind !== 'button') throw Error('missing refresh action');
+    const fields = flatten((await h.service.control(id, refresh.action)).elements);
+    const save = fields.find(e => e.kind === 'button' && e.command === 'config.submit');
+    if (save?.kind !== 'button') throw Error('missing save action');
+    return { fields, save: save.action };
+  };
+  const form = await open();
+  expect(form.fields).toContainEqual(expect.objectContaining({
+    name: 'session_model', value: 'default',
+    options: expect.arrayContaining([
+      { value: 'default', text: '沿用会话当前模型' },
+      { value: 'gpt-6.1-sol', text: 'GPT 6.1 Sol' },
+    ]),
+  }));
+  await h.service.control(id, form.save, { session_model: 'default', max_concurrent_runs: '8' });
+  expect(h.provider.setModel).not.toHaveBeenCalled();
+
+  const changed = await h.service.control(id, (await open()).save, { session_model: 'gpt-6.1-sol' });
+  expect(JSON.stringify(changed)).toContain('GPT 6.1 Sol');
+  expect(h.provider.setModel).toHaveBeenCalledTimes(1);
+  expect(h.provider.setModel).toHaveBeenCalledWith('native', 'gpt-6.1-sol');
+  await h.service.control(id, (await open()).save, { max_concurrent_runs: '9' });
+  expect(h.provider.setModel).toHaveBeenCalledTimes(1);
 });
 
 it('serves exact Feishu control PNGs from same-origin URLs under the existing image security policy', async () => {
@@ -1737,6 +1774,7 @@ it.each(['expiry', 'owner', 'password', 'access'] as const)('rejects a persisted
 
 it.each(['codex', 'claude', 'zcode', 'kilo', 'dsh', 'pi'] as const)('opens %s settings from persistent models without worker reads, including when offline', async tool => {
   const h = await harness(tool), id = (await h.service.list())[0]!.id;
+  const field = tool === 'codex' ? 'session_model' : 'model';
   const models = vi.spyOn(h.client, 'models').mockResolvedValue([{ value: 'provider/first', label: 'First' }]);
   const open = flatten((await h.service.control(id, 'config')).elements);
   expect(models).not.toHaveBeenCalled();
@@ -1744,7 +1782,7 @@ it.each(['codex', 'claude', 'zcode', 'kilo', 'dsh', 'pi'] as const)('opens %s se
   if (refresh.kind !== 'button') throw Error('refresh');
   const refreshed = flatten((await h.service.control(id, refresh.action)).elements);
   expect(models).toHaveBeenCalledOnce();
-  expect(refreshed.find(e => e.kind === 'select' && e.name === 'model')).toMatchObject({ options: expect.arrayContaining([{ value: 'provider/first', text: 'First' }]) });
+  expect(refreshed.find(e => e.kind === 'select' && e.name === field)).toMatchObject({ options: expect.arrayContaining([{ value: 'provider/first', text: 'First' }]) });
   const health = vi.spyOn(h.client, 'health').mockRejectedValue(Error('offline'));
   const roster = vi.spyOn(h.client, 'listSessions').mockRejectedValue(Error('offline'));
   const conversation = vi.spyOn(h.client, 'conversation').mockRejectedValue(Error('offline'));
@@ -1752,7 +1790,7 @@ it.each(['codex', 'claude', 'zcode', 'kilo', 'dsh', 'pi'] as const)('opens %s se
   models.mockClear(); models.mockRejectedValue(Error('offline'));
   const restarted = h.makeService(); await restarted.load();
   const cached = flatten((await restarted.control(id, 'config')).elements);
-  expect(cached.find(e => e.kind === 'select' && e.name === 'model')).toMatchObject({ options: expect.arrayContaining([{ value: 'provider/first', text: 'First' }]) });
+  expect(cached.find(e => e.kind === 'select' && e.name === field)).toMatchObject({ options: expect.arrayContaining([{ value: 'provider/first', text: 'First' }]) });
   for (const spy of [models, health, roster, conversation, reasoning]) expect(spy).not.toHaveBeenCalled();
 });
 

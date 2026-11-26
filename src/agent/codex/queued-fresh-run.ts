@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 type FreshQueueOptions = Omit<Parameters<typeof createCodexQueueRun>[0], 'threadId'> & {
+  model?: string;
   developerInstructions?: string;
   sessionName?: string;
 };

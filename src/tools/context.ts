@@ -45,14 +45,14 @@ export function controlsForTool(root: Controls, toolId: AgentKind, scope?: strin
   return proxy;
 }
 
-/** The model this run must use: the scope's own choice, else the bridge default.
- * Shared scopes follow their settings scope; a shared scope without one (an
- * imported session with no personal group) keeps whatever the session used. */
+/** Resolve a model override where the bridge manages model selection.
+ * Existing Codex sessions and imported shared sessions own their model. */
 export function effectiveModel(root: Controls, toolId: AgentKind, scope?: string): string | undefined {
   const controls = controlsForTool(root, toolId, scope);
+  const binding = scope ? executionBinding(controls, scope) : undefined;
+  if (toolId === 'codex' && binding?.nativeId && binding.nativeCreated !== false) return undefined;
   const explicit = resolveModelArg(toolId, controls.profileConfig.preferences.model);
   if (explicit) return explicit;
-  const binding = scope ? controls.toolBindings?.get(scope) : undefined;
   if ((binding?.linkedSource || binding?.auxiliaryWorkgroup) && (!scope || !controls.toolBindings?.settingsScope(scope))) return undefined;
   return controls.agentDefaults?.get(toolId);
 }
