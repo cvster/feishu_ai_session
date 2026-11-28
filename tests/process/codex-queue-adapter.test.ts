@@ -1,6 +1,6 @@
 import { appendFile, chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -9,10 +9,23 @@ import { CodexAdapter } from '../../src/agent/codex/adapter.js';
 import { CodexThreadReader } from '../../src/session/codex-thread-reader.js';
 import type { AgentEvent } from '../../src/agent/types.js';
 
+const directQueueFixtures = vi.hoisted(() => new Set<string>());
+vi.mock('../../src/platform/codex-binary', async importOriginal => {
+  const original = await importOriginal<typeof import('../../src/platform/codex-binary')>();
+  return { ...original, spawnCodexProcess(...[command, args, options]: Parameters<typeof original.spawnCodexProcess>) {
+    // The fake Windows .cmd launcher truncates multiline argv. Run its Node
+    // script directly for the multiline case, as a native executable receives it.
+    if (args?.[0] === 'queue' && directQueueFixtures.has(command))
+      return original.spawnCodexProcess(process.execPath, [join(dirname(command), 'codex-fake.mjs'), ...args], options);
+    return original.spawnCodexProcess(command, args, options);
+  } };
+});
+
 describe('CodexAdapter native queue mode', () => {
   const cleanup: string[] = [];
 
   afterEach(async () => {
+    directQueueFixtures.clear();
     vi.unstubAllEnvs();
     await Promise.all(cleanup.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   });
@@ -176,12 +189,14 @@ describe('CodexAdapter native queue mode', () => {
   it.each(['newline', 'parts'] as const)('recognizes completed queued input with native %s formatting and releases its observer', async formatting => {
     const fake = await createQueueCodex('completed', false, formatting); cleanup.push(fake.dir);
     const prompt = formatting === 'parts' ? 'first line\nsecond line' : 'group request';
+    if (process.platform === 'win32' && formatting === 'parts') directQueueFixtures.add(fake.path);
     const run = createCodexQueueRun({ runId: 'native-format', binary: fake.path, profileStateDir: fake.dir,
       codexHome: fake.dir, inheritCodexHome: false, remote: 'unix://', cwd: fake.dir,
       sandbox: 'read-only', prompt, threadId: 'thread-existing', clientUserMessageId: 'native-format' });
     try {
       const seen: AgentEvent[] = [];
       const drain = (async () => { for await (const event of run.events) seen.push(event); })();
+      await vi.waitFor(async () => expect(JSON.parse(await readFile(join(fake.dir, 'state.json'), 'utf8')).prompt).toBe(prompt));
       await vi.waitFor(() => expect(seen.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' }));
       await drain;
       expect(seen).toContainEqual({ type: 'system', threadId: 'thread-existing', turnId: 'turn-queued' });

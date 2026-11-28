@@ -142,7 +142,8 @@ it.each(['codex', 'claude', 'zcode', 'kilo', 'dsh'] as const)('runs %s in the or
   expect(prompt.context).toMatchObject({ channel: 'a2a', actor: 'member' }); expect(prompt.context.chat_id).toBeUndefined();
   expect(prompt.rules.delivery).toContain('不通过飞书'); expect(prompt.rules.permissions).toContain('在本机修改源码和拷贝源码');
   expect(h.send).not.toHaveBeenCalled(); expect(h.create).not.toHaveBeenCalled();
-  expect((await stat(h.tasksPath)).mode & 0o777).toBe(0o600);
+  // Win32 stat does not expose ACLs as POSIX owner/group/other bits.
+  if (process.platform !== 'win32') expect((await stat(h.tasksPath)).mode & 0o777).toBe(0o600);
   expect((await h.request(`/tasks/${id}`, undefined, h.second.token)).status).toBe(404);
   expect((await h.request('/tasks', undefined, h.second.token)).body.tasks).toEqual([]);
 });
@@ -317,9 +318,10 @@ it('does not stop an accepted model task when the HTTP listener restarts or auto
 
 it('provides a dependency-free caller that discovers the card, submits once and polls the final artifact', async () => {
   const h = await setup();
-  const result = await promisify(execFile)('python3', ['tools/a2a-client.py', '--agent-card',
+  const python = process.env.PYTHON ?? (process.platform === 'win32' ? 'python' : 'python3');
+  const result = await promisify(execFile)(python, ['tools/a2a-client.py', '--agent-card',
     `http://127.0.0.1:${h.config.port}/LennoxGao/agents/c-series/agent-card.json`, '--question', '检查联调环境', '--request-id', 'python-client-1'],
-    { cwd: process.cwd(), env: { ...process.env, A2A_TOKEN: h.issued.token }, timeout: 10_000 });
+    { cwd: process.cwd(), env: { ...process.env, PYTHONIOENCODING: 'utf-8', A2A_TOKEN: h.issued.token }, timeout: 10_000 });
   expect(result.stdout.trim()).toBe('检查完成。'); expect(result.stderr).toContain('TASK_STATE_COMPLETED');
   expect(h.agent.runOptions).toHaveLength(1); expect(h.send).not.toHaveBeenCalled();
 });

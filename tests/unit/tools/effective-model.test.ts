@@ -46,6 +46,7 @@ it('omits a model override for existing Codex sessions and their shared routes',
   bindings.set('oc_source', { ...source, model: 'p/group' });
   expect(effectiveModel(controls, 'codex', 'oc_source')).toBeUndefined();
   expect(effectiveModel(controls, 'codex', 'oc_shared')).toBeUndefined();
+  await bindings.flush();
 });
 
 it('leaves a session imported from elsewhere on whatever model it already uses', async () => {
