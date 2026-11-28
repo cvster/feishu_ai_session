@@ -32,7 +32,6 @@ async function harness(status: 'pending' | 'active' = 'active', twoGroups = fals
   const history = join(home, `${originalId}.jsonl`); await writeFile(history, 'source');
   const source = { toolId: 'codex' as const, sourceId: home, nativeId: originalId, historyPath: history };
   const bindings = new ToolBindingStore(join(tmp.profile, 'tool-bindings.json')); await bindings.load();
-  if (offlineWeb) bindings.set('oc_web', {toolId:'codex',sourceId:home,nativeId:originalId,nativeCreated:true,name:'AA-Web-offline'});
   if (status === 'active') {
     bindings.set('aux_shared', { toolId: 'codex', sourceId: home, name: 'FF-原会话', nativeCreated: false, linkedSource: source });
     bindings.linkAuxiliary('oc_aux', 'aux_shared');
@@ -102,9 +101,9 @@ async function harness(status: 'pending' | 'active' = 'active', twoGroups = fals
   return { controls, channel, submit, records, message, cardAction, download, history, memberGet, createGroup, catalog, workspaces, webUrl, client, cwd: tmp.workspace, approvalsPath: join(tmp.profile, 'ff-approvals.json') };
 }
 it('executes authenticated Web input through the full bridge while Feishu is unavailable',async()=>{
-  const h=await harness('active',false,true);
+  const h=await harness('pending',false,true);
   const rows=await (await fetch(h.webUrl+'/api/sessions')).json() as {id:string;scope:string;feishuChatId?:string;canSend:boolean}[];
-  const row=rows.find(r=>r.feishuChatId==='oc_web')!;expect(row?.canSend).toBe(true);
+  const row=rows.find(r=>r.scope.startsWith('web:'))!;expect(row?.canSend).toBe(true);expect(row.feishuChatId).toBeUndefined();
   const input={requestId:'full-offline-web-request-123',text:'offline local question'};
   const send=()=>fetch(h.webUrl+'/api/sessions/'+row.id+'/send',{method:'POST',headers:{Origin:h.webUrl,'Content-Type':'application/json'},body:JSON.stringify(input)});
   expect((await send()).status).toBe(202);expect((await send()).status).toBe(202);

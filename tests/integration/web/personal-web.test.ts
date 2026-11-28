@@ -206,21 +206,27 @@ it('opens A2A for a grouped native Web conversation and retires it on native arc
   expect(h.send).not.toHaveBeenCalled(); expect(h.create).not.toHaveBeenCalled();
 });
 
-it('lists only group-linked Web sessions, retains hidden native identities and rejects their old URLs', async () => {
+it('lists unbound AA Web sessions with a stable identity, keeps other unbound sessions hidden, and respects archives', async () => {
   const h = await harness('codex'); await h.replies.stop();
   const routes = new WebRoutes(join(h.dir, 'web-routes.json'), 'test', 'cli_test'); await routes.load(); h.controls.webRoutes = routes;
   const unbound = { ...h.native, nativeId: 'unbound-native', name: 'AA-cffex-行情' };
-  h.provider.list.mockResolvedValue([h.native, unbound]);
+  h.provider.list.mockResolvedValue([h.native, unbound, { ...unbound, nativeId: 'ordinary', name: '普通会话' },
+    { ...unbound, nativeId: 'archived-aa', name: 'AA-已归档', archived: true }]);
   h.controls.ownerRefreshState = 'failed'; h.controls.ownerRefreshError = 'Request failed with status code 429';
   const get = vi.mocked(h.channel.rawClient.im.v1.chat.get); get.mockClear();
   const rows = await h.service.list();
-  expect(rows.map(r => r.name)).toEqual(['AA-web']); expect(rows[0]!.feishuChatId).toBe('oc_group');
+  expect(rows.map(r => r.name)).toEqual(['AA-web', 'AA-cffex-行情']); expect(rows[0]!.feishuChatId).toBe('oc_group');
   const scope = routes.scope({ toolId: 'codex', sourceId: h.client.sourceId, nativeId: unbound.nativeId });
   expect(routes.get(scope)?.nativeId).toBe(unbound.nativeId); expect(get).not.toHaveBeenCalled();
-  // Once a real group is bound, the same stable native identity becomes visible.
+  const original = rows.find(r => r.scope === scope)!;
+  expect(original.canSend).toBe(true); expect(original.feishuChatId).toBeUndefined();
+  // Binding a group adds a link without changing the Web identity.
   h.bindings.set('oc_second', { toolId: 'codex', sourceId: h.client.sourceId, nativeId: unbound.nativeId, nativeCreated: true });
-  const linked = (await h.service.list()).find(r => r.scope === scope)!; expect(linked).toBeDefined();
+  const linked = (await h.service.list()).find(r => r.scope === scope)!;
+  expect(linked).toMatchObject({ id: original.id, feishuChatId: 'oc_second' });
   h.catalog.markChatDissolved('oc_second', []);
+  expect((await h.service.list()).find(r => r.id === original.id)?.feishuChatId).toBeUndefined();
+  h.bindings.archive('codex', h.client.sourceId, unbound.nativeId);
   expect((await h.service.list()).some(r => r.id === linked.id)).toBe(false);
   await expect(h.service.read(linked.id)).rejects.toMatchObject({ status: 404 });
   await expect(h.service.send(linked.id, 'hidden-request-id-123', 'hidden')).rejects.toMatchObject({ status: 404 });
@@ -302,7 +308,7 @@ it('keeps old group URLs as aliases and forks/archives native Web sessions witho
   const fork=await h.service.control(native.id,'fork');const forkButton=fork.elements.find(e=>e.kind==='button')!;
   if(forkButton.kind!=='button')throw Error('Missing fork confirmation');
   await h.service.control(native.id,forkButton.action);await h.service.control(native.id,forkButton.action);expect(h.provider.fork).toHaveBeenCalledOnce();
-  expect((await h.service.list()).some(r=>r.name==='AA-web（分叉）')).toBe(false);expect(h.create).not.toHaveBeenCalled();
+  expect((await h.service.list()).some(r=>r.name==='AA-web（分叉）')).toBe(true);expect(h.create).not.toHaveBeenCalled();
   const archive=await h.service.control(native.id,'finish');const archiveButton=archive.elements.find(e=>e.kind==='button')!;
   if(archiveButton.kind!=='button')throw Error('Missing archive confirmation');
   await h.service.control(native.id,archiveButton.action);expect(h.provider.archive).toHaveBeenCalledOnce();
@@ -1208,7 +1214,7 @@ it.each(['codex', 'claude', 'zcode', 'kilo', 'dsh', 'pi'] as const)('console man
   expect(h.provider.archive).not.toHaveBeenCalled(); expect(h.bindings.get('oc_group')?.nativeId).toBe('native');
 });
 
-it('shows an auxiliary-only source once, excludes unbound/A2A-only history and hides a closed last entrance', async () => {
+it('shows an auxiliary-only source once, excludes unbound FF history and keeps an active AA source after its group closes', async () => {
   const h = await harness('codex'); await h.replies.stop();
   h.controls.webRoutes = new WebRoutes(join(h.dir, 'group-routes.json'), 'test', 'cli_test');
   const groups = await managedShared(h), group = groups.get('oc_shared')!;
@@ -1222,7 +1228,7 @@ it('shows an auxiliary-only source once, excludes unbound/A2A-only history and h
   expect((await h.service.list()).map(s => s.name)).toEqual(['AA-web']);
   expect((await h.consoleService.snapshot(true)).sharedTargets.map(s => s.name)).toEqual(['AA-web']);
   await groups.closeDissolvedChat('oc_shared');
-  expect(await h.service.list()).toEqual([]);
+  expect((await h.service.list()).map(s => [s.name, s.feishuChatId])).toEqual([['AA-web', undefined]]);
   expect((await h.consoleService.snapshot(true)).sharedTargets).toEqual([]);
   expect(h.provider.archive).not.toHaveBeenCalled();
 });

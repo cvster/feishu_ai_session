@@ -321,12 +321,21 @@ export class PersonalSessionService {
     const grouped = groupSessionBindings(c.toolBindings, c.auxiliary?.groups?.(), this.deps.catalog);
     const groupedKeys = new Set(grouped.flatMap(([, b]) => b.nativeId ? [sessionRefKey(b.toolId, b.sourceId, b.nativeId)] : []));
     return this.bindings().flatMap(([scope, b]) => {
-      if (isWebScope(scope) ? !b.nativeId || !groupedKeys.has(sessionRefKey(b.toolId, b.sourceId, b.nativeId)) : !grouped.some(([group]) => group === scope)) return [];
+      const nativeRoute = isWebScope(scope);
+      if (nativeRoute ? !b.nativeId : !grouped.some(([group]) => group === scope)) return [];
       if (this.deps.controls.auxiliary?.isAuxiliary(scope) || ['topic', 'p2p'].includes(this.groups.get(scope)?.mode ?? '')) return [];
       // A not-yet-started session is only shown while its group is confirmed.
       if (b.nativeCreated === false && this.groups.get(scope)?.mode !== 'group') return [];
       const meta = this.metadata.get(b.toolId), tool = this.deps.controls.toolRegistry?.find(b.toolId);
       const row = meta?.sourceId === b.sourceId ? meta.rows.find(r => r.nativeId === b.nativeId) : undefined;
+      if (nativeRoute && b.nativeId) {
+        if ((tool && tool.sourceId !== b.sourceId) || c.toolBindings?.isArchived(b.toolId, b.sourceId, b.nativeId) ||
+          this.deps.catalog?.isThreadArchived(b.nativeId)) return [];
+        // AA conversations are usable in Web before a group is created.
+        // This exception does not change the Feishu association candidates.
+        if (!groupedKeys.has(sessionRefKey(b.toolId, b.sourceId, b.nativeId)) &&
+          !namedSession(b.nativeId, row?.name, b.name)?.startsWith('AA')) return [];
+      }
       if (row?.archived || (isWebScope(scope)&&this.deps.controls.webRoutes?.get(scope)?.archived) || (meta?.sourceId === b.sourceId && meta.listed && meta.capabilities?.sessionListAuthoritative && b.nativeCreated !== false && b.nativeId && !row)) return [];
       const catalog = this.deps.catalog?.entries().filter(r => r.scopeId === scope && r.status === 'active' && r.agentId === b.toolId &&
         (!r.sourceId || r.sourceId === b.sourceId) && (!r.botAppId || r.botAppId === this.deps.controls.profileConfig.accounts.app.id) &&
