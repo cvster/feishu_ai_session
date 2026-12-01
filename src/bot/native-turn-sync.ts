@@ -13,6 +13,7 @@ import { writeFileAtomic } from '../platform/atomic-write';
 import { log } from '../core/logger';
 import { PollHealth } from '../core/poll-health';
 import { publishCards, type CardPart } from '../card/multipart';
+import { FeishuCardUpdateError } from '../card/transport';
 import { notifyCompletion, type CompletionDelivery } from './completion-notification';
 import type { SessionNameSync } from './thread-name';
 
@@ -26,6 +27,7 @@ interface Delivery extends CompletionDelivery {
   inputMessageId?: string;
   inputSendingAt?: number;
   cardId?: string;
+  cardExpired?: boolean;
   messageId?: string;
   sendingAt?: number;
   sendingSince?: number;
@@ -104,7 +106,8 @@ export async function startNativeTurnSync(deps: NativeTurnSyncDeps) {
     return response.data.message_id;
   }
   async function publish(scope: string, id: string, turn: NativeConversationTurn, delivery: Delivery, force = false): Promise<boolean> {
-    if (!active(scope, id) || stopped || delivery.skipped || (turn.bridge && !delivery.legacyBridge && !delivery.replay)) return false;
+    if (!active(scope, id) || stopped || delivery.skipped || delivery.cardExpired ||
+        (turn.bridge && !delivery.legacyBridge && !delivery.replay)) return false;
     const input = turn.bridge ? '' : turn.input.trim();
     if (input && !delivery.inputMessageId) {
       const markdown = `💻 **来自 ${displayName} 界面**\n\n${input.slice(0, 8000)}${input.length > 8000 ? '…' : ''}`;
@@ -231,7 +234,15 @@ export async function startNativeTurnSync(deps: NativeTurnSyncDeps) {
             const delivery = binding.turns[turn.id];
             if (!delivery) continue;
             if (refresh && (refresh.scope !== scope || delivery.messageId !== refresh.messageId && !delivery.parts?.some(part => part.messageId === refresh.messageId))) continue;
-            if (await publish(scope, id, turn, delivery, !!refresh)) refreshed ||= !!refresh;
+            try {
+              if (await publish(scope, id, turn, delivery, !!refresh)) refreshed ||= !!refresh;
+            } catch (error) {
+              if (!(error instanceof FeishuCardUpdateError) || error.code !== 200750) throw error;
+              // The original card was already sent and can no longer be edited.
+              delivery.cardExpired = true;
+              await save();
+              log.info(phase, 'card-expired', { scope, sessionId: id, turnId: turn.id, messageId: delivery.messageId });
+            }
           }
           const old = Object.entries(binding.turns).sort((a, b) => a[1].createdAtMs - b[1].createdAtMs);
           for (const [turnId, delivery] of old.slice(0, -300)) {

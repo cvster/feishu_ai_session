@@ -99,6 +99,12 @@ export async function prepareFeishuCard(channel: LarkChannel, card: object): Pro
   return visit(card);
 }
 
+export class FeishuCardUpdateError extends Error {
+  constructor(readonly code: number, message: string) {
+    super(`Feishu CardKit update rejected (${code}): ${message}`);
+  }
+}
+
 /** One transport boundary for every tool and card publisher. */
 export function installFeishuCardTransport(channel: LarkChannel): void {
   if (installed.has(channel)) return;
@@ -110,6 +116,6 @@ export function installFeishuCardTransport(channel: LarkChannel): void {
     const response = await channel.rawClient.cardkit.v1.card.update({ path: { card_id: cardId }, data: {
       card: { type: 'card_json', data: JSON.stringify(prepared) }, sequence, uuid: `u_${cardId}_${sequence}`,
     } });
-    if (response.code) throw new Error(`Feishu CardKit update rejected (${response.code}): ${response.msg ?? 'unknown error'}`);
+    if (response.code) throw new FeishuCardUpdateError(response.code, response.msg ?? 'unknown error');
   };
 }

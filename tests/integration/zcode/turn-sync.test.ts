@@ -8,6 +8,7 @@ import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
 import { ToolBindingStore } from '../../../src/tools/bindings';
 import { SessionCatalog } from '../../../src/session/catalog';
 import { startNativeTurnSync } from '../../../src/bot/native-turn-sync';
+import { installFeishuCardTransport } from '../../../src/card/transport';
 import { projectZcodeConversation } from '../../../src/agent/zcode/conversation';
 
 const cleanup: (() => Promise<void>)[] = [];
@@ -58,6 +59,46 @@ it('baselines old hi222, forwards new native input and incremental answer once, 
   expect(await second.refreshMessage('oc_personal', 'om_2')).toBe(true);
   expect(await second.stopScope('oc_personal')).toBe(false); // No unrelated desktop stop through a detached reader.
 });
+it('continues native message delivery past an expired historical card', async () => {
+  const h = await fixture();
+  const update = vi.fn(async (_request: { path: { card_id: string }; data: { card: { data: string } } }) =>
+    ({ code: 0, msg: 'ok' }));
+  Object.assign(h.channel.rawClient, { cardkit: { v1: { card: { update } } } });
+  vi.mocked(h.channel.createCard)
+    .mockResolvedValueOnce({ cardId: 'card_expired' })
+    .mockResolvedValueOnce({ cardId: 'card_recent' });
+  installFeishuCardTransport(h.channel);
+  const sync = await h.start();
+
+  h.snapshot.messages.push(...messages('previous', 2000, 'desktop', true));
+  h.advance(3000);
+  await sync.runNow();
+  expect(h.create).toHaveBeenCalledTimes(2);
+
+  update.mockImplementation(async request => request.path.card_id === 'card_expired'
+    ? { code: 200750, msg: 'ErrMsg: queried result is expired;' }
+    : { code: 0, msg: 'ok' });
+  update.mockClear();
+  h.snapshot.messages.at(-1).parts[0].text = 'updated historical answer';
+  const recent = messages('recent', 4000, 'desktop', true);
+  recent[0].parts[0].text = 'recent desktop question';
+  recent[1].parts[0].text = 'recent desktop answer';
+  h.snapshot.messages.push(...recent);
+  h.advance(5000);
+
+  await sync.runNow();
+  expect(h.create.mock.calls.map(([request]) => request.data.content)).toEqual([
+    expect.any(String), expect.stringContaining('card_expired'),
+    expect.stringContaining('recent desktop question'), expect.stringContaining('card_recent'),
+  ]);
+  expect(update.mock.calls.map(([request]) => request.data.card.data)).toContainEqual(expect.stringContaining('recent desktop answer'));
+  await sync.stop();
+  const restarted = await h.start();
+  await restarted.runNow();
+  expect(update.mock.calls.filter(([request]) => request.path.card_id === 'card_expired')).toHaveLength(1);
+  expect(h.create).toHaveBeenCalledTimes(4);
+});
+
 it('does not repeat worker-origin or unknown-origin inputs/answers even with identical text', async () => {
   const h = await fixture(), sync = await h.start(); h.advance(3000);
   const bridged = messages('bridge', 2000, 'bridge', true); bridged[0].info.metadata.inputIntent.inputOrigin = 'desktop';
