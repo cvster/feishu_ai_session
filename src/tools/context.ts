@@ -85,7 +85,14 @@ export async function isWorkerScopeArchived(controls: Controls, scope: string): 
   if (!(tool.agent instanceof DurableAgentAdapter)) return false;
   try {
     const health = await tool.agent.client.health();
-    if (health.capabilities?.conversation) return (await tool.agent.client.conversation(binding.nativeId)).archived;
+    if (health.capabilities?.conversation) {
+      if (binding.toolId === 'codex' && health.capabilities.sessions.list) {
+        const row = (await tool.listSessions()).find(row => row.nativeId === binding.nativeId);
+        if (typeof row?.archived === 'boolean') return row.archived;
+        // A new fork can be readable before it appears in the session list.
+      }
+      return (await tool.agent.client.conversation(binding.nativeId)).archived;
+    }
     if (health.capabilities?.sessions.list) {
       const row = (await tool.listSessions()).find(row => row.nativeId === binding.nativeId);
       if (!row && binding.nativeCreated !== false) throw new RunRejected('archive-check-unavailable', '无法确认原会话状态');

@@ -96,9 +96,11 @@ export type PreparedRunFlowResult = Extract<StartRunFlowResult, { ok: false }> |
   cwdRealpath: string; resumeFrom?: string; sessionId?: string; threadId?: string;
 };
 
-export async function prepareRunFlow(input: StartRunFlowInput): Promise<PreparedRunFlowResult> {
+export async function checkRunArchive(input: Pick<StartRunFlowInput, 'scopeId' | 'sessionCatalog' | 'checkSessionArchived'>):
+  Promise<Extract<StartRunFlowResult, { ok: false }> | undefined> {
+  const isScopeArchived = () => input.sessionCatalog?.isScopeArchived(input.scopeId);
   try {
-    if (input.sessionCatalog?.isScopeArchived(input.scopeId) || await input.checkSessionArchived?.()) {
+    if (isScopeArchived() || await input.checkSessionArchived?.() || isScopeArchived()) {
       return { ok: false, rejectReason: { code: 'session-archived',
         userVisible: '会话已归档。请通过控制台手动绑定未归档的会话。' } };
     }
@@ -108,6 +110,11 @@ export async function prepareRunFlow(input: StartRunFlowInput): Promise<Prepared
       detail: error instanceof Error ? error.message : String(error),
       retryable: !(error instanceof RunRejected) || error.retryable } };
   }
+}
+
+export async function prepareRunFlow(input: StartRunFlowInput): Promise<PreparedRunFlowResult> {
+  const archiveRejection = await checkRunArchive(input);
+  if (archiveRejection) return archiveRejection;
   const requestedCwd =
     input.workspaces.cwdFor(input.scopeId) ?? input.profileConfig.workspaces.default ?? '';
   const workspace = await resolveWorkingDirectory(requestedCwd);

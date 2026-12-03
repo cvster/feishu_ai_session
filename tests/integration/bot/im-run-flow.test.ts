@@ -1,18 +1,24 @@
 import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { capabilityForTool, claudeCapability } from '../../../src/agent/capability';
 import { ActiveRuns } from '../../../src/bot/active-runs';
 import { startRunFlow } from '../../../src/bot/run-flow';
+import { submitQueuedRunFlow } from '../../../src/bot/queued-run-flow';
 import { ProcessPool } from '../../../src/bot/process-pool';
+import type { Controls } from '../../../src/commands';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
 import { RunExecutor } from '../../../src/runtime/run-executor';
 import { SessionStore } from '../../../src/session/store';
 import { SessionCatalog } from '../../../src/session/catalog';
 import { WorkspaceStore } from '../../../src/workspace/store';
 import { RunRejected } from '../../../src/runtime/errors';
+import { ToolBindingStore } from '../../../src/tools/bindings';
+import { isWorkerScopeArchived } from '../../../src/tools/context';
+import { ToolRegistry } from '../../../src/tools/types';
 import { FakeAgentAdapter } from '../../helpers/fake-agent';
 import { createTmpProfile, type TmpProfile } from '../../helpers/tmp-profile';
+import { fixture } from '../../helpers/worker-fixture';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -115,6 +121,51 @@ describe('IM run flow', () => {
     expect(await startRunFlow(input)).toMatchObject({ ok: false, rejectReason: { code: 'archive-check-unavailable', retryable: true } });
     expect(h.agent.runOptions).toEqual([]);
   });
+
+  it.each(['active', 'archived', 'newly-forked', 'unavailable', 'archived-during-check'] as const)(
+    'checks Codex metadata once before queuing a message: %s', async mode => {
+      const h = await createHarness({ defaultWorkspace: true });
+      h.profileConfig.agentKind = 'codex';
+      const scopeId = 'chat-1', nativeId = 'native-codex';
+      const catalog = new SessionCatalog(join(h.tmp.profile, 'catalog.json'));
+      const row = { nativeId, cwd: h.tmp.workspace, createdAtMs: 0, updatedAtMs: 0, archived: mode === 'archived' };
+      const list = vi.fn(async () => {
+        if (mode === 'unavailable') throw new Error('worker offline');
+        if (mode === 'archived-during-check') catalog.archiveScope(scopeId, nativeId);
+        return mode === 'newly-forked' ? [] : [row];
+      });
+      const conversation = vi.fn(async (id: string) => ({ id, cwd: row.cwd, archived: false, turns: [] }));
+      const worker = await fixture('codex', { list, conversation, history: async () => undefined });
+      worker.finish();
+      const submit = vi.spyOn(worker.adapter, 'submitQueued');
+      const bindings = new ToolBindingStore(join(h.tmp.profile, 'bindings.json'));
+      const binding = { toolId: 'codex' as const, sourceId: worker.client.sourceId, nativeId, nativeCreated: true };
+      bindings.set(scopeId, binding);
+      await bindings.flush();
+      const tools = new ToolRegistry();
+      tools.register({ id: 'codex', sourceId: worker.client.sourceId, label: 'Codex', agent: worker.adapter,
+        listSessions: () => worker.client.listSessions() });
+      const controls = { toolBindings: bindings, toolRegistry: tools } as Controls;
+
+      const result = await submitQueuedRunFlow({ scopeId, nativeBinding: binding,
+        scope: { source: 'im', chatId: scopeId, actorId: 'ou_user' }, prompt: 'continue', attachments: [],
+        access: { ok: true, reason: 'allowed-user' }, capability: capabilityForTool('codex', h.profileConfig),
+        profileConfig: h.profileConfig, sessions: h.sessions, sessionCatalog: catalog, workspaces: h.workspaces,
+        executor: h.executor, now: 1000, requestKey: 'message', checkSessionArchived: () => isWorkerScopeArchived(controls, scopeId),
+      }, worker.adapter);
+
+      expect(list).toHaveBeenCalledOnce();
+      expect(conversation).toHaveBeenCalledTimes(mode === 'newly-forked' ? 1 : 0);
+      if (mode === 'active' || mode === 'newly-forked') {
+        expect(result).toMatchObject({ ok: true });
+        expect(submit).toHaveBeenCalledOnce();
+      } else {
+        expect(result).toMatchObject({ ok: false, rejectReason: mode === 'unavailable'
+          ? { code: 'archive-check-unavailable', retryable: true } : { code: 'session-archived' } });
+        expect(submit).not.toHaveBeenCalled();
+      }
+      await catalog.flush();
+    });
 
   it('keeps permanent binding failures non-retryable', async () => {
     const h = await createHarness({ defaultWorkspace: true });

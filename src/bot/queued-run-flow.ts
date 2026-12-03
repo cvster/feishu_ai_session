@@ -1,5 +1,5 @@
 import type { StartRunFlowInput, StartRunFlowResult } from './run-flow';
-import { prepareRunFlow } from './run-flow';
+import { checkRunArchive, prepareRunFlow } from './run-flow';
 import { DurableAgentAdapter } from '../worker/adapter';
 import { jobIdFor } from '../worker/store';
 import { resolveModelArg, resolveReasoningEffort } from '../agent/models';
@@ -9,14 +9,11 @@ export async function submitQueuedRunFlow(
   input: StartRunFlowInput,
   agent: DurableAgentAdapter,
 ): Promise<Extract<StartRunFlowResult, { ok: false }> | { ok: true; job: WorkerJob }> {
-  const prepared = await prepareRunFlow(input);
+  const prepared = await prepareRunFlow({ ...input, checkSessionArchived: undefined });
   if (!prepared.ok) return prepared;
   if (!input.requestKey) throw new Error('Durable submission requires a request key');
-  if (await input.checkSessionArchived?.())
-    return {
-      ok: false,
-      rejectReason: { code: 'session-archived', userVisible: '会话已归档，未提交新消息。' },
-    };
+  const archiveRejection = await checkRunArchive(input);
+  if (archiveRejection) return archiveRejection;
   const policy = prepared.policy;
   const job = await agent.submitQueued({
     enqueue: true,
