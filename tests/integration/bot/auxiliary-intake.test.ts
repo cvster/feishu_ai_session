@@ -26,7 +26,7 @@ import { log } from '../../../src/core/logger';
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const f of cleanups.splice(0).reverse()) await f(); vi.restoreAllMocks(); });
 const originalId = '11111111-1111-4111-8111-111111111111';
-async function harness(status: 'pending' | 'active' = 'active', twoGroups = false, offlineWeb = false) {
+async function harness(status: 'pending' | 'active' = 'active', twoGroups = false, offlineWeb = false, deferWeb = false) {
   const tmp = await createTmpProfile('aux-intake-'); cleanups.push(() => tmp.cleanup());
   const home = join(tmp.profile, 'codex-home'); await mkdir(home);
   const history = join(home, `${originalId}.jsonl`); await writeFile(history, 'source');
@@ -87,7 +87,7 @@ async function harness(status: 'pending' | 'active' = 'active', twoGroups = fals
     await writeFile(join(tmp.profile,'web-receipts.json'),JSON.stringify({version:1,receipts:{},favorites:{},webOwner:{version:1,profile:'codex',appId:'cli_test',ownerId:'ou_owner',verifiedAt:Date.now()-1}}));
   }
   const bridge = await startChannel({ cfg: profile, controls, agent, sessions: new SessionStore(join(tmp.profile, 'sessions.json')),
-    sessionCatalog: catalog, workspaces,
+    sessionCatalog: catalog, workspaces, deferWeb,
     appPaths: { profileDir: tmp.profile, mediaDir: join(tmp.profile, 'media'), secretsFile: join(tmp.profile, 'secret'), keystoreSaltFile: join(tmp.profile, 'salt') },
   }); cleanups.push(() => bridge.disconnect());
   let count = 0;
@@ -98,8 +98,20 @@ async function harness(status: 'pending' | 'active' = 'active', twoGroups = fals
   const cardAction = (cmd: string, chatId = 'oc_callback') => handlers.cardAction!({
     messageId: `om_${cmd}`, chatId, operator: { openId: 'ou_owner' }, action: { tag: 'button', value: { cmd } },
   });
-  return { controls, channel, submit, records, message, cardAction, download, history, memberGet, createGroup, catalog, workspaces, webUrl, client, cwd: tmp.workspace, approvalsPath: join(tmp.profile, 'ff-approvals.json') };
+  return { controls, channel, submit, records, message, cardAction, download, history, memberGet, createGroup, catalog, workspaces, webUrl, bridge, client, cwd: tmp.workspace, approvalsPath: join(tmp.profile, 'ff-approvals.json') };
 }
+it('defers binding the Web port until the reconnect handoff', async () => {
+  const h = await harness('pending', false, true, true);
+  // A predecessor can still own the port while the replacement connects.
+  const old = createServer();
+  await new Promise<void>((resolve, reject) => {
+    old.once('error', reject);
+    old.listen(Number(new URL(h.webUrl).port), '127.0.0.1', resolve);
+  });
+  await new Promise<void>(resolve => old.close(() => resolve()));
+  await h.bridge.startWeb();
+  expect((await fetch(h.webUrl + '/api/sessions')).status).toBe(200);
+});
 it('executes authenticated Web input through the full bridge while Feishu is unavailable',async()=>{
   const h=await harness('pending',false,true);
   const rows=await (await fetch(h.webUrl+'/api/sessions')).json() as {id:string;scope:string;feishuChatId?:string;canSend:boolean}[];

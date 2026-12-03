@@ -260,6 +260,7 @@ export async function runStart(opts: StartOptions): Promise<void> {
                   workspaces,
                   controls: nextControls,
                   appPaths: nextRuntime.appPaths,
+                  deferWeb: true,
                 });
                 console.log('[restart] disconnecting old bridge...');
                 try {
@@ -268,6 +269,8 @@ export async function runStart(opts: StartOptions): Promise<void> {
                   console.warn('[restart] old disconnect failed:', err);
                 }
                 bridge = next_bridge;
+                // The old bridge owns the configured Web port until disconnect.
+                await bridge.startWeb();
                 // Update while the old app lock is still held. Registry write paths
                 // prune stale entries by matching the currently persisted app lock.
                 await updateEntry(entry.id, {

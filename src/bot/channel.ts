@@ -236,6 +236,7 @@ function stringifyArgs(args: unknown[]): string {
 
 export interface BridgeChannel {
   channel: LarkChannel;
+  startWeb(): Promise<void>;
   disconnect(): Promise<void>;
 }
 
@@ -247,6 +248,7 @@ export interface StartChannelDeps {
   workspaces: WorkspaceStore;
   controls: Controls;
   appPaths?: Pick<AppPaths, 'secretsFile' | 'keystoreSaltFile' | 'mediaDir' | 'profileDir'>;
+  deferWeb?: boolean;
 }
 
 export async function startChannel(deps: StartChannelDeps): Promise<BridgeChannel> {
@@ -840,7 +842,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       if (a2a) log.info('a2a', 'listening', { profile: controls.profile });
     } catch (error) { log.warn('a2a', 'startup-failed', { error: String(error) }); }
   }
-  if (deps.appPaths?.profileDir && controls.toolBindings) {
+  async function startWeb(): Promise<void> {
+    if (disconnecting || bridgeWeb || !deps.appPaths?.profileDir || !controls.toolBindings) return;
     const webControls = new WebSessionControls(async (scope, owner) => {
       if (disconnecting) throw new WebError(503, '桥接正在重连，请稍后重试');
       const localControls=isWebScope(scope)?new Proxy(controls,{get(target,key,receiver){
@@ -881,8 +884,9 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         syncNames: async toolId => { await Promise.all([...nameSyncs].filter(([id]) => !toolId || id === toolId).map(([, sync]) => sync.tick())); } });
       bridgeWeb = await startBridgeWeb({ configPath: join(deps.appPaths.profileDir, 'web.json'), service, consoleService });
       if (bridgeWeb) log.info('web', 'listening', { url: bridgeWeb.url });
-    } catch { log.warn('web', 'startup-failed', { reason: '请检查 web 配置或端口占用' }); }
+    } catch (error) { log.warn('web', 'startup-failed', { reason: '请检查 web 配置或端口占用', error: String(error) }); }
   }
+  if (!deps.deferWeb) await startWeb();
   if (feishuConnected) await controls.auxiliaryApprovals?.recover();
 
   modelCacheSync = deps.appPaths?.profileDir ? startWorkerModelCache({
@@ -916,6 +920,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
 
   return {
     channel,
+    startWeb,
     disconnect: async () => {
       disconnecting = true;
       modelCacheSync?.stop();
