@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, open, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -36,14 +36,64 @@ async function fixture(stoppable = false) {
   const reader = { ...(stoppable ? { stopTurn: stopNative } : {}), read: vi.fn(async () => projectZcodeConversation(structuredClone(snapshot))), close: vi.fn(async () => {}) };
   const create = vi.fn(async (..._args: any[]) => ({ code: 0, data: { message_id: `om_${create.mock.calls.length}` } }));
   const channel = { createCard: vi.fn(async () => ({ cardId: 'card_one' })), updateCardById: vi.fn(async () => {}), rawClient: { im: { v1: { message: { create } } } } } as unknown as LarkChannel;
+  const statePath = join(dir, 'sync.json');
   let clock = 1000;
   const start = async () => {
     const sync = await startNativeTurnSync({ toolId: 'zcode', displayName: 'ZCode', channel, controls, catalog, sourceId: 'local-zcode', reader,
-      statePath: join(dir, 'sync.json'), intervalMs: 60_000, now: () => clock });
+      statePath, intervalMs: 60_000, now: () => clock });
     cleanup.push(() => sync.stop()); return sync;
   };
-  return { add, bindings, catalog, controls, snapshot, reader, stopNative, create, channel, start, advance: (at: number) => { clock = at; } };
+  return { add, bindings, catalog, controls, snapshot, reader, stopNative, create, channel, statePath, start, advance: (at: number) => { clock = at; } };
 }
+
+it.each([
+  ['older history', (index: number) => 500 + index],
+  ['history tied at the binding baseline', () => 1000],
+] as const)('leaves a full mirror ledger untouched on repeat polls and restart with %s', async (_label, timestamp) => {
+  const h = await fixture();
+  h.snapshot.messages = Array.from({ length: 301 }, (_, index) => messages(`history-${index}`, timestamp(index), 'desktop', true)).flat();
+  const first = await h.start();
+  // An open descriptor keeps the original inode from being reused by an atomic replacement.
+  const ledger = await open(h.statePath, 'r');
+  try {
+    const stored = JSON.parse(await ledger.readFile('utf8'));
+    expect(Object.keys(stored.bindings['["oc_personal","local-zcode","sess_native"]'].turns)).toHaveLength(300);
+    const originalInode = (await ledger.stat()).ino;
+    await first.runNow();
+    await first.runNow();
+    expect((await stat(h.statePath)).ino).toBe(originalInode);
+    await first.stop();
+    await h.start();
+    expect((await stat(h.statePath)).ino).toBe(originalInode);
+    expect(h.create).not.toHaveBeenCalled();
+  } finally {
+    await ledger.close();
+  }
+});
+
+it('resumes a pending historical replay before pruning a full mirror ledger', async () => {
+  const h = await fixture();
+  h.catalog.upsertActive({ ...h.catalog.entries()[0]!, preserveBinding: true, recentTurnReplayCount: 1 });
+  h.snapshot.messages = Array.from({ length: 300 }, (_, index) => messages(`history-${index}`, 500 + index, 'desktop', true)).flat();
+  const replay = messages('historical-replay', 400, 'desktop', true);
+  replay[0].parts[0].text = 'historical replay question';
+  h.snapshot.messages.push(...replay, ...messages('live-tail', 900));
+  h.create.mockRejectedValueOnce(new Error('lost receipt'));
+  const first = await h.start();
+  expect(h.create).toHaveBeenCalledOnce();
+  expect(h.catalog.entries()[0]!.recentTurnReplayCount).toBeUndefined();
+  await first.stop();
+
+  const second = await h.start();
+  expect(h.create).toHaveBeenCalledTimes(5);
+  const [failed, retried] = h.create.mock.calls.map(([request]) => request.data);
+  expect(retried.content).toContain('historical replay question');
+  expect(retried.uuid).toBe(failed.uuid);
+  expect(await second.refreshMessage('oc_personal', 'om_5')).toBe(true);
+  await second.runNow();
+  expect(h.create).toHaveBeenCalledTimes(5);
+});
+
 it('baselines old hi222, forwards new native input and incremental answer once, and resumes the same card after restart', async () => {
   const h = await fixture(), first = await h.start(); expect(h.create).not.toHaveBeenCalled();
   h.advance(3000); h.snapshot.messages.push(...messages('new-hi222', 2000)); await first.runNow();

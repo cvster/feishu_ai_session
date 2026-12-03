@@ -14,10 +14,10 @@ import { renderText } from '../card/text-renderer';
 import { getMessageReplyMode, getShowToolCalls } from '../config/schema';
 import { log } from '../core/logger';
 import { PollHealth } from '../core/poll-health';
-import { publishCards, checkSendWindow, deliveryUuid, sendDeliveryMessage, type CardPart } from '../card/multipart';
+import { publishCards, checkSendWindow, deliveryUuid, sendDeliveryMessage, SendWindowExpiredError, type CardPart } from '../card/multipart';
 import { notifyCompletion, type CompletionDelivery } from '../bot/completion-notification';
 import { DurableAgentAdapter } from './adapter';
-import { isJobActive, isJobWaiting, type WorkerJob } from './protocol';
+import { isJobActive, isJobWaiting, type RunDelivery, type WorkerJob } from './protocol';
 import { nativeSessionFields } from '../tools/definitions';
 import { sharedJobPersonalScope, namedSharedMessages } from './shared-history';
 import { messageRequestId } from './identity';
@@ -39,11 +39,14 @@ interface ReplyDelivery extends CompletionDelivery {
   auxiliaryLayoutVersion?: number;
   auxiliaryPreviousReply?: boolean;
   skipped?: boolean;
+  pausedAt?: number;
+  completionPausedAt?: number;
   inputMessageId?: string;
   inputSendingSince?: number;
   queueSignature?: string;
   nativeRecovery?: { turnId: string; signature?: string; finished?: boolean };
 }
+interface ReplyMirror { scope: string; key: string; input: string }
 export interface WorkerRepliesDeps {
   canPublish?(): boolean;
   adapter: DurableAgentAdapter;
@@ -138,7 +141,8 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
           (r.threadId ?? r.sessionId) === binding.nativeId)?.boundAt;
         if (boundAt && job.createdAt < boundAt) continue;
         const key = `shared-reply:${job.id}:${deliveryUuid(JSON.stringify([scope, binding.toolId, binding.sourceId, binding.nativeId]))}`;
-        if (deliveries[key]?.finished && deliveries[key]?.controlsVersion === 1) continue;
+        const delivery = deliveries[key];
+        if (delivery?.pausedAt !== undefined || delivery?.finished && delivery.controlsVersion === 1) continue;
         const messages = await namedSharedMessages(deps.controls, deps.channel, job);
         if (!messages.length) continue;
         const input = messages.map(m => `${m.senderName}：\n${m.content}`).join('\n\n');
@@ -146,7 +150,7 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
       } catch (error) { log.warn('worker-replies', 'shared-mirror-failed', { toolId: deps.adapter.id, jobId: job.id, error: error instanceof Error ? error.message : String(error) }); }
     }
   }
-  async function publish(job: WorkerJob, mirror?: { scope: string; key: string; input: string }): Promise<void> {
+  async function publish(job: WorkerJob, mirror?: ReplyMirror): Promise<void> {
     const source = job.options.delivery!;
     const webBinding=isWebScope(source.scope)?executionBinding(deps.controls,source.scope):undefined;
     const webGroup=webBinding&&deps.controls.toolBindings?.activePersonalBindings().find(([,b])=>b.toolId===webBinding.toolId&&b.sourceId===webBinding.sourceId&&b.nativeId===webBinding.nativeId)?.[0];
@@ -155,6 +159,21 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
       operatorOpenId: deps.controls.botOwnerId! } : webGroup?{...source,scope:webGroup,chatId:webGroup,replyTo:'',replyInThread:false}:{ ...source };
     const webKey=webGroup?`web-reply:${job.id}:${deliveryUuid(webGroup)}`:undefined;
     const ledgerKey = mirror?.key ?? webKey ?? job.id, messageKey = mirror?.key ?? webKey ?? `worker-reply:${job.id}`;
+    try {
+      await updateDelivery(job, { source, target, ledgerKey, messageKey, mirror });
+    } catch (error) {
+      const delivery = deliveries[ledgerKey];
+      if (!(error instanceof SendWindowExpiredError) || !delivery) throw error;
+      delivery.pausedAt = Date.now();
+      try { await save(); } catch (saveError) { delete delivery.pausedAt; throw saveError; }
+      refreshKeys.delete(ledgerKey);
+      log.warn('worker-replies', 'delivery-paused', { toolId: deps.adapter.id, jobId: job.id, error: error.message });
+    }
+  }
+
+  async function updateDelivery(job: WorkerJob, { source, target, ledgerKey, messageKey, mirror }: {
+    source: RunDelivery; target: RunDelivery; ledgerKey: string; messageKey: string; mirror?: ReplyMirror;
+  }) {
     if (mirror && sharedJobPersonalScope(deps.controls, deps.catalog, job) !== mirror.scope) return;
     if (deps.controls.auxiliary?.isAuxiliary(target.scope) && !deps.controls.auxiliary.isActive(target.scope)) return;
     const observer = recovered.get(job.id);
@@ -177,10 +196,12 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
     const latest = latestSharedReplies.get(target.scope);
     const auxiliaryPreviousReply = auxiliary && !!latest && newerReply(latest, job);
     const previousDelivery = deliveries[ledgerKey];
-    const layoutChanged = auxiliary && (!previousDelivery?.finished || !!previousDelivery.messageId) && (previousDelivery?.auxiliaryLayoutVersion !== 1 || previousDelivery.auxiliaryPreviousReply !== auxiliaryPreviousReply);
-    const repairControls = previousDelivery?.mode === 'card' && previousDelivery.controlsVersion !== 1;
     if (previousDelivery?.skipped) return;
     deliveryScopes.set(ledgerKey, target.scope);
+    if (previousDelivery?.pausedAt !== undefined && (previousDelivery.finished || isJobActive(job) ||
+        (!auxiliary && !previousDelivery.nativeRecovery))) return;
+    const layoutChanged = auxiliary && (!previousDelivery?.finished || !!previousDelivery.messageId) && (previousDelivery?.auxiliaryLayoutVersion !== 1 || previousDelivery.auxiliaryPreviousReply !== auxiliaryPreviousReply);
+    const repairControls = previousDelivery?.mode === 'card' && previousDelivery.controlsVersion !== 1;
     const nativeTurn = binding.nativeId ? await recoveryTurn(job, previousDelivery, binding.nativeId, layoutChanged) : undefined;
     deps.controls.messageQueue?.observeReply?.(target.scope, `worker:${target.scope}:${job.id}`, job.createdAt,
       nativeTurn ? nativeTurn.state.terminal === 'running' : isJobActive(job));
@@ -221,6 +242,16 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
     if (deps.controls.auxiliaryApprovals) state = await deps.controls.auxiliaryApprovals.review(source.scope, job.id, source.replyTo, state);
     const lastEvent = snapshot.events.at(-1)?.seq ?? 0;
     const finished = nativeTurn ? nativeTurn.state.terminal !== 'running' : !isJobActive(snapshot.job);
+    if (previousDelivery?.pausedAt !== undefined) {
+      if (!finished) return;
+      // Approval cards and native-run bookkeeping do not resend the paused reply.
+      if (auxiliary) await deps.controls.auxiliary!.trackRun(target.scope, job.id, target.replyTo, false, target.operatorOpenId);
+      const nativeRecovery = previousDelivery.nativeRecovery;
+      deliveries[ledgerKey] = { ...previousDelivery, finished: true,
+        ...(nativeRecovery ? { nativeRecovery: { ...nativeRecovery, finished: true } } : {}) };
+      try { await save(); } catch (error) { deliveries[ledgerKey] = previousDelivery; throw error; }
+      return;
+    }
     const nativeSignature = nativeTurn ? createHash('sha256').update(JSON.stringify(nativeTurn.state)).digest('hex') : undefined;
     let delivery = deliveries[ledgerKey];
     if (!delivery) {
@@ -263,7 +294,7 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
       if (!active()) return;
       if (!delivery.messageId) {
         // Feishu uuid deduplicates for one hour. Pause ambiguous sends after it.
-        if (delivery.sendingSince && Date.now() - delivery.sendingSince >= 55 * 60_000) throw new Error('消息发送结果未确认且已超过去重窗口，暂停自动重发；任务仍保留在执行服务中');
+        checkSendWindow(delivery.sendingSince, Date.now());
         if (!delivery.sendingSince) { delivery.sendingSince = Date.now(); await save(); }
         const uuid = deliveryUuid(messageKey);
         const response = await deps.channel.rawClient.im.v1.message.reply({ path: { message_id: target.replyTo },
@@ -279,10 +310,18 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
     }
     // Finished ledgers from earlier versions are not retroactively notified.
     const sourceBinding = deps.controls.toolBindings?.get(source.scope);
-    if (finished && !previousDelivery?.finished && !mirror && !deps.controls.auxiliary?.isAuxiliary(source.scope) &&
-        !sourceBinding?.linkedSource && !sourceBinding?.sharedScope && !sourceBinding?.auxiliaryWorkgroup) await notifyCompletion({ channel: deps.channel,
-      target: { ...target, replyTo: delivery.parts?.filter(part => part.messageId).at(-1)?.messageId ?? delivery.messageId },
-      ownerId: deps.controls.botOwnerId, key: messageKey, delivery, save, active });
+    if (finished && !previousDelivery?.finished && delivery.completionPausedAt === undefined && !mirror && !deps.controls.auxiliary?.isAuxiliary(source.scope) &&
+        !sourceBinding?.linkedSource && !sourceBinding?.sharedScope && !sourceBinding?.auxiliaryWorkgroup) {
+      try {
+        await notifyCompletion({ channel: deps.channel,
+          target: { ...target, replyTo: delivery.parts?.filter(part => part.messageId).at(-1)?.messageId ?? delivery.messageId },
+          ownerId: deps.controls.botOwnerId, key: messageKey, delivery, save, active });
+      } catch (error) {
+        if (!(error instanceof SendWindowExpiredError)) throw error;
+        delivery.completionPausedAt = Date.now();
+        log.warn('worker-replies', 'completion-paused', { toolId: deps.adapter.id, jobId: job.id, error: error.message });
+      }
+    }
     if (nativeTurn) delivery.nativeRecovery = { turnId: nativeTurn.id, signature: nativeSignature, finished };
     delivery.queueSignature = queueSignature;
     refreshKeys.delete(ledgerKey);
@@ -314,6 +353,7 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
       if (!job) return false;
       // Serialize with the sole publisher, including a sync already in progress.
       await running;
+      if (deliveries[job.id]?.pausedAt !== undefined) throw new SendWindowExpiredError();
       refreshKeys.add(job.id); nativeCache.delete(deps.controls.toolBindings?.get(scope)?.nativeId ?? '');
       await runNow(); return true;
     },

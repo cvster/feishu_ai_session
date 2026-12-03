@@ -100,6 +100,8 @@ export interface WorkerJob extends WorkerSubmission {
 }
 export interface StoredEvent { seq: number; at: number; event: AgentEvent }
 export interface JobSnapshot { job: WorkerJob; events: StoredEvent[] }
+/** With reset, jobs replaces the local list. Otherwise it contains only upserts since the requested cursor. */
+export interface WorkerJobListUpdate { cursor: string; reset: boolean; jobs: WorkerJob[] }
 export interface WorkerEndpoint { version: 1; url: string; token: string; pid: number }
 export const isJobActive = (job: WorkerJob): boolean => job.status === 'accepted' || job.status === 'running';
 export const isJobWaiting = (job:WorkerJob):boolean => job.status==='accepted'&&job.enqueue===true&&job.queue?.version===1&&!job.queue.dispatchedAt;

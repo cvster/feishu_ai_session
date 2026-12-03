@@ -110,8 +110,11 @@ export interface MultipartDelivery {
 }
 export interface CardTarget { chatId: string; replyTo?: string; replyInThread?: boolean }
 export const deliveryUuid = (key: string) => createHash('sha256').update(key).digest('hex').slice(0, 48);
+export class SendWindowExpiredError extends Error {
+  constructor() { super('消息发送结果未确认且已超过去重窗口，暂停自动重发'); }
+}
 export function checkSendWindow(since: number | undefined, now: number): void {
-  if (since !== undefined && now - since >= 55 * 60_000) throw new Error('消息发送结果未确认且已超过去重窗口，暂停自动重发');
+  if (since !== undefined && now - since >= 55 * 60_000) throw new SendWindowExpiredError();
 }
 export async function sendDeliveryMessage(channel: LarkChannel, target: CardTarget, type: string, content: string, uuid: string): Promise<string> {
   const data = { msg_type: type, content, uuid };
@@ -148,11 +151,13 @@ export async function publishCards(input: {
       await save();
     };
     if (!input.force && part.hash === hash && part.messageId) continue;
-    if (!part.cardId) { part.cardId = (await channel.createCard(card)).cardId; await persist(); }
-    check();
     if (!part.messageId) {
       if (index === 0 && delivery.sendingSince !== undefined) part.sendingSince = delivery.sendingSince;
       checkSendWindow(part.sendingSince, now);
+    }
+    if (!part.cardId) { part.cardId = (await channel.createCard(card)).cardId; await persist(); }
+    check();
+    if (!part.messageId) {
       part.sendingSince ??= now;
       if (index === 0) delivery.sendingSince = part.sendingSince;
       await persist(); check();

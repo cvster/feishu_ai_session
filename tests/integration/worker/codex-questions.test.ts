@@ -16,7 +16,9 @@ beforeEach(() => {
     { type: 'userMessage', content: [{ type: 'text', text: 'input' }] },
     { type: 'agentMessage', id: 'question', questions: [{ title: 'Choose', options: ['A', 'B'] }, { title: 'Other?' }] },
   ] }] };
-  mocks.reader = { readThread: vi.fn(async () => mocks.snapshot), watchLoadedThread: vi.fn(async () => true), listArchivedThreadIds: vi.fn(async () => [] as string[]), steerTurn: vi.fn(async () => {}), stop: vi.fn(async () => {}) };
+  mocks.reader = { readThread: vi.fn(async () => mocks.snapshot), readThreadMetadata: vi.fn(async () => ({ id: mocks.snapshot.id, status: mocks.snapshot.status })),
+    readLatestThreadTurn: vi.fn(async () => ({ ...mocks.snapshot, turns: mocks.snapshot.turns.slice(-1) })), watchLoadedThread: vi.fn(async () => true),
+    listArchivedThreadIds: vi.fn(async () => [] as string[]), steerTurn: vi.fn(async () => {}), stop: vi.fn(async () => {}) };
   mocks.reader.listArchivedThreads = vi.fn(async () => (await mocks.reader.listArchivedThreadIds()).map((id: string) => ({ id })));
 });
 async function fixture() {
@@ -57,9 +59,34 @@ it.each([undefined, { id: 'other', cwd: '/project' }, { id: 'thread', cwd: '' }]
   expect(mocks.reader.readThread).not.toHaveBeenCalled();
 });
 it('exposes only current in-flight native questions and never invokes inference', async () => {
+  mocks.snapshot.status.activeFlags = [];
   const h = await fixture(), questions = await h.sessions.questions!('thread');
   expect(questions).toHaveLength(1); expect(questions[0]).toMatchObject({ available: true, origin: 'native', request: { kind: 'async', turnId: 'turn' } });
+  expect(mocks.reader.readThread).not.toHaveBeenCalled();
   mocks.snapshot.turns[0].status = 'completed'; expect(await h.sessions.questions!('thread')).toEqual([]);
+});
+it('stops at metadata for idle threads without pending input', async () => {
+  mocks.snapshot.status.type = 'idle';
+  const h = await fixture();
+  expect(await h.sessions.questions!('thread')).toEqual([]);
+  expect(mocks.reader.readLatestThreadTurn).not.toHaveBeenCalled();
+  expect(mocks.reader.readThread).not.toHaveBeenCalled();
+  expect(mocks.reader.listArchivedThreadIds).not.toHaveBeenCalled();
+});
+it('does not scan archived history for an unloaded thread with no pending questions', async () => {
+  mocks.snapshot.status.type = 'notLoaded';
+  mocks.snapshot.turns[0].status = 'completed';
+  const h = await fixture();
+  expect(await h.sessions.questions!('thread')).toEqual([]);
+  expect(mocks.reader.listArchivedThreadIds).not.toHaveBeenCalled();
+  expect(mocks.reader.watchLoadedThread).not.toHaveBeenCalled();
+});
+it('preserves unavailable async questions in recovered unloaded turns', async () => {
+  mocks.snapshot.status.type = 'notLoaded';
+  const h = await fixture();
+  expect(await h.sessions.questions!('thread')).toMatchObject([{ available: false, origin: 'native', request: { kind: 'async' } }]);
+  mocks.reader.listArchivedThreadIds.mockResolvedValue(['thread']);
+  expect(await h.sessions.questions!('thread')).toEqual([]);
 });
 it('supports partial asynchronous answers and keeps remaining questions answerable', async () => {
   const h = await fixture(), question = (await h.sessions.questions!('thread'))[0]!, [a, b] = question.request.questions;

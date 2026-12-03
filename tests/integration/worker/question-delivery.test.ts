@@ -75,6 +75,31 @@ it('revalidates token, message, binding, source, application and archive before 
   h.question.delivery!.sourceId = 'source'; h.catalog.archiveScope(d.scope, 'native'); await expect(h.handle.handleAction(d.scope, d.messageId, d.token, { q_0: '0' })).rejects.toThrow();
   expect(h.client.answer).not.toHaveBeenCalled(); await h.catalog.flush();
 });
+it('accepts the last partial answer while a poll is pending and ignores its stale result', async () => {
+  const h = await fixture(), d = await h.delivery();
+  h.question.request.kind = 'async';
+  h.question.request.questions.push({ ...h.question.request.questions[0]!, id: 'earlier' });
+  h.question.request.answeredQuestionIds = ['earlier'];
+  let releasePoll!: (questions: WorkerQuestion[]) => void;
+  const pendingResult = new Promise<WorkerQuestion[]>(resolve => { releasePoll = resolve; });
+  const stale = structuredClone(h.question);
+  const calls = h.client.questions.mock.calls.length;
+  h.client.questions.mockImplementationOnce(() => pendingResult);
+  const poll = h.handle.runNow();
+  let answer: Promise<void> | undefined;
+  try {
+    await vi.waitFor(() => expect(h.client.questions).toHaveBeenCalledTimes(calls + 1));
+    answer = h.handle.handleAction(d.scope, d.messageId, d.token, { q_0: '0' });
+    await vi.waitFor(() => expect(h.client.answer).toHaveBeenCalledOnce());
+    await answer;
+  } finally {
+    releasePoll([stale]);
+    await poll;
+    await answer;
+  }
+  expect((await h.ledger()).entries[0][1].status).toBe('submitted');
+  await expect(h.handle.handleAction(d.scope, d.messageId, d.token, { q_0: '0' })).rejects.toThrow('问题已结束或回答已提交');
+});
 it('keeps stable cards and tokens, and never persists answers or retries a lost answer receipt', async () => {
   const h = await fixture(), d = await h.delivery(); h.client.answer.mockRejectedValueOnce(Error('receipt lost'));
   await expect(h.handle.handleAction(d.scope, d.messageId, d.token, { custom_0: 'private-answer' })).rejects.toThrow('receipt lost');

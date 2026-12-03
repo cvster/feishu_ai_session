@@ -314,7 +314,10 @@ export async function startWorkerServer(options: WorkerServerOptions) {
     toolApi.connectionExclusive = 'desktopRemoteEnabled' in options.agent && options.agent.desktopRemoteEnabled === true;
     if (await handleWorkerToolRequest(req, res, url, toolApi)) return;
     if (req.method === 'GET' && url.pathname === '/health') return reply(res, 200, { version: 1, toolId: options.agent.id, sourceId: options.sourceId, botAppId: options.botAppId, manifest: options.manifest ?? { label: options.agent.displayName, nativeField: 'sessionId', sessionKind: 'native-session', historyFormat: 'json', nativeHistory: false }, capabilities: workerCapabilities(toolApi), nativeReasoningEfforts: true, ...(options.agent.id === 'zcode' ? { zcodeRegistryResume: true, zcodeNativeStop: 'desktopRemoteEnabled' in options.agent && options.agent.desktopRemoteEnabled === true && typeof options.agent.stopNativeTurn === 'function', zcodeSessionNames: 'desktopRemoteEnabled' in options.agent && options.agent.desktopRemoteEnabled === true && typeof options.agent.renameSession === 'function', zcodeDesktopRemote: 'desktopRemoteEnabled' in options.agent && options.agent.desktopRemoteEnabled === true, zcodeDesktopRemoteConfigId: 'desktopRemoteConfigId' in options.agent ? options.agent.desktopRemoteConfigId : undefined } : {}), ...(options.agent.id === 'kilo' ? { kiloEditorSync: true, kiloNativeInputOrigin: true } : {}) });
-    if (req.method === 'GET' && url.pathname === '/jobs') return reply(res, 200, store.list());
+    if (req.method === 'GET' && url.pathname === '/jobs') {
+      const cursor = url.searchParams.get('cursor');
+      return reply(res, 200, cursor === null ? store.list() : store.listSince(cursor));
+    }
     if (req.method === 'POST' && url.pathname === '/jobs') {
       return reply(res, 200, await submit(await readWorkerBody(req, 2_000_000) as unknown as WorkerSubmission));
     }

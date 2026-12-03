@@ -104,9 +104,14 @@ export function createCodexWorkerSessions(options: CodexThreadReaderOptions, sou
   };
   const questions = async (id: string): Promise<WorkerQuestion[]> => {
     await Promise.all([load(), legacyLoaded]);
-    if ((await reader.listArchivedThreadIds()).includes(id)) return [];
-    await reader.watchLoadedThread(id).catch(() => false);
-    const snapshot = await reader.readThread(id), turn = snapshot.turns.at(-1);
+    const metadata = await reader.readThreadMetadata(id);
+    if (metadata.status?.type === 'idle' && ![...prompts.values()].some(prompt => prompt.request.threadId === id)) return [];
+    const mayBeActive = !metadata.status || metadata.status.type === 'active';
+    if (mayBeActive) {
+      if ((await reader.listArchivedThreadIds()).includes(id)) return [];
+      await reader.watchLoadedThread(id).catch(() => false);
+    }
+    const snapshot = await reader.readLatestThreadTurn(metadata), turn = snapshot.turns.at(-1);
     if (!turn || turn.status !== 'inProgress') return [];
     const result = new Map<string, WorkerQuestion>();
     for (const [key, prompt] of prompts) if (prompt.request.threadId === id && prompt.request.turnId === turn.id)
@@ -119,6 +124,7 @@ export function createCodexWorkerSessions(options: CodexThreadReaderOptions, sou
       const key = codexInputKey(request);
       result.set(key, { id: key, request, available: snapshot.status?.type === 'active' && !claimedAnswers.has(key), origin: isBridge(id, turn) ? 'unknown' : 'native' });
     }
+    if (!mayBeActive && result.size && (await reader.listArchivedThreadIds()).includes(id)) return [];
     const record = legacyFor(id, turn);
     return [...result.values()].map(question => record ? { ...question, origin: 'worker' as const, delivery: {
       scope: record.scope, chatId: record.messages[0]?.chatId ?? record.scope.split(':')[0]!,

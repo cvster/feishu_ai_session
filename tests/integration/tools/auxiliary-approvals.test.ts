@@ -143,7 +143,8 @@ it('parses only explicit complete permission requests, including JSON fences', (
   expect(parseApprovalRequest('```json\n' + requestText + '\n```')?.action).toContain('src/main.ts');
 });
 
-it.each([false, true])('routes a completed Claude permission response to the correct approval destination (private=%s)', async privateEntry => {
+it.each([{ privateEntry: false, paused: false }, { privateEntry: true, paused: false }, { privateEntry: false, paused: true }])(
+  'routes a completed Claude permission response to the correct approval destination (private=$privateEntry, paused=$paused)', async ({ privateEntry, paused }) => {
   const h = await setup(privateEntry, 'claude');
   const catalog = new SessionCatalog(join(h.dir, 'catalog')); await catalog.load();
   const sessions = new SessionStore(join(h.dir, 'sessions')); await sessions.load();
@@ -153,14 +154,30 @@ it.each([false, true])('routes a completed Claude permission response to the cor
   const job = { id: 'claude-job', status: 'completed', createdAt: 1000, options: { sessionId: '11111111-1111-4111-8111-111111111111', cwd: h.dir,
     delivery: { scope: h.scope, chatId: h.message.chatId, replyTo: 'om_question', operatorOpenId: 'ou_member', botAppId: 'cli_bot', sourceId: h.dir } } };
   const snapshot = { job, events: [{ seq: 1, event: { type: 'text', delta: requestText } }, { seq: 2, event: { type: 'done', terminationReason: 'normal' } }] };
-  const publisher = await startWorkerReplies({ adapter: { id: 'claude', client: { sourceId: h.dir, list: async () => [job], snapshot: async () => snapshot } } as any,
+  const statePath = join(h.dir, 'replies');
+  const readJob = vi.fn(async () => snapshot);
+  if (paused) {
+    await h.auxiliary.trackRun(h.scope, job.id, 'om_question', true, 'ou_member');
+    await writeFile(statePath, JSON.stringify({ version: 1, deliveries: { [job.id]: {
+      mode: 'card', sequence: 0, lastEvent: -1, pushedAt: 0, pausedAt: 1,
+    } } }));
+  }
+  const publisher = await startWorkerReplies({ adapter: { id: 'claude', client: { sourceId: h.dir, list: async () => [job], snapshot: readJob } } as any,
     channel: h.channel, controls: { profileConfig: profile, cfg: profile, toolBindings: h.bindings, auxiliary: h.auxiliary, auxiliaryApprovals: h.approvals } as any,
-    sessions, catalog, activeRuns: new ActiveRuns(), statePath: join(h.dir, 'replies'), intervalMs: 60_000,
+    sessions, catalog, activeRuns: new ActiveRuns(), statePath, intervalMs: 60_000,
     renderOptions: () => ({ auxiliary: true }) });
   try {
     await publisher.runNow(); expect(h.create.mock.calls[0]?.[0]).toMatchObject({ data: { receive_id: privateEntry ? 'oc_privategroup' : 'oc_group' } });
-    expect(reply.mock.calls[0]?.[0]).toMatchObject({ path: { message_id: 'om_question' } });
-    expect(h.cards).toHaveLength(2); expect(JSON.stringify(h.cards[1])).not.toContain('ff_permission_request');
+    if (paused) {
+      await publisher.runNow();
+      expect(readJob).toHaveBeenCalledOnce();
+      expect(reply).not.toHaveBeenCalled();
+      expect(h.auxiliary.canStop(h.scope, 'ou_member', job.id)).toBe(false);
+      expect(h.cards).toHaveLength(1);
+    } else {
+      expect(reply.mock.calls[0]?.[0]).toMatchObject({ path: { message_id: 'om_question' } });
+      expect(h.cards).toHaveLength(2); expect(JSON.stringify(h.cards[1])).not.toContain('ff_permission_request');
+    }
     if (privateEntry) expect(JSON.stringify(h.cards[0])).toContain('<at id=ou_owner></at>');
     await h.approvals.action(await h.event()); expect(h.resume).toHaveBeenCalledOnce();
   } finally { await publisher.stop(); await catalog.flush(); await sessions.flush(); }

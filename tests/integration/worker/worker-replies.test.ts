@@ -139,11 +139,47 @@ it('never replies to an archived group and fails closed beyond the ambiguous-sen
   const first = await h.start(); await first.runNow(); await first.stop();
   const ledger = JSON.parse(await readFile(h.statePath, 'utf8'));
   ledger.deliveries[h.job.id].sendingSince = Date.now() - 60 * 60_000; await writeFile(h.statePath, JSON.stringify(ledger));
-  const second = await h.start(); await second.runNow(); expect(h.reply).toHaveBeenCalledOnce(); await second.stop();
+  const second = await h.start();
+  try {
+    await second.runNow();
+    expect(h.reply).toHaveBeenCalledOnce();
+    const stored = JSON.parse(await readFile(h.statePath, 'utf8'));
+    expect(stored.deliveries[h.job.id].pausedAt).toEqual(expect.any(Number));
+    const snapshot = vi.spyOn(h.client, 'snapshot');
+    await second.runNow(); await second.runNow();
+    expect(snapshot).not.toHaveBeenCalled();
+    snapshot.mockRestore();
+  } finally { await second.stop(); }
+  const snapshot = vi.spyOn(h.client, 'snapshot');
+  const paused = await h.start();
+  try {
+    await paused.runNow();
+    expect(snapshot).not.toHaveBeenCalled();
+  } finally { await paused.stop(); snapshot.mockRestore(); }
   h.catalog.archiveScope('oc_group', 'native'); await h.catalog.flush();
   const third = await h.start();
   try { await third.runNow(); expect(h.reply).toHaveBeenCalledOnce(); }
   finally { await third.stop(); await h.sessions.flush(); }
+});
+
+it('finishes the card when only its completion notification is past the send window', async () => {
+  const h = await repliesFixture(); h.controls.botOwnerId = 'ou_owner';
+  const first = await h.start(); await first.runNow();
+  h.finish(); await vi.waitFor(async () => expect((await h.client.snapshot(h.job.id)).job.status).toBe('completed'));
+  h.reply.mockRejectedValueOnce(new Error('completion ack lost'));
+  await first.runNow(); await first.stop();
+  const ledger = JSON.parse(await readFile(h.statePath, 'utf8'));
+  ledger.deliveries[h.job.id].completionSendingSince = Date.now() - 60 * 60_000;
+  await writeFile(h.statePath, JSON.stringify(ledger));
+
+  const publisher = await h.start();
+  try {
+    await publisher.runNow(); await publisher.runNow();
+    const stored = JSON.parse(await readFile(h.statePath, 'utf8'));
+    expect(stored.deliveries[h.job.id]).toMatchObject({ finished: true, completionPausedAt: expect.any(Number) });
+    expect(await publisher.refreshMessage('oc_group', 'om_reply')).toBe(true);
+    expect(h.reply).toHaveBeenCalledTimes(2);
+  } finally { await publisher.stop(); await h.catalog.flush(); await h.sessions.flush(); }
 });
 
 it('delivers a private Claude FF result only as a reply to its private request, including after restart', async () => {
@@ -207,6 +243,31 @@ it('reattaches an interrupted observer to its exact live native turn, keeping th
       expect(h.channel.updateCardById).toHaveBeenCalledTimes(updates);
     } finally { await third.stop(); }
   } finally { await second.stop(); await h.catalog.flush(); await h.sessions.flush(); }
+});
+
+it('keeps a paused native reply attached to its original stop target after restart', async () => {
+  const h = await repliesFixture(); const first = await h.start(); await first.runNow();
+  await h.client.stop(h.job.id);
+  await vi.waitFor(async () => expect((await h.client.snapshot(h.job.id)).job.status).toBe('interrupted'));
+  await first.stop();
+  const ledger = JSON.parse(await readFile(h.statePath, 'utf8'));
+  Object.assign(ledger.deliveries[h.job.id], { pausedAt: Date.now(), nativeRecovery: { turnId: 'original-turn' } });
+  await writeFile(h.statePath, JSON.stringify(ledger));
+  const health = await h.adapter.client.health();
+  vi.spyOn(h.adapter.client, 'health').mockResolvedValue({ ...health, capabilities: { ...health.capabilities!, conversation: true, nativeTurnStop: true } });
+  const { initialState } = await import('../../../src/card/run-state');
+  vi.spyOn(h.adapter.client, 'conversation').mockResolvedValue({ id: 'native', cwd: h.dir, archived: false,
+    turns: [{ id: 'original-turn', bridge: true, bridgeJobId: h.job.id, input: '', createdAtMs: h.job.createdAt, state: initialState }] });
+  const stopTurn = vi.spyOn(h.adapter.client, 'stopNativeTurn').mockResolvedValue(true);
+  const restarted = await h.start();
+  try {
+    await restarted.runNow();
+    expect(restarted.ownsRecoveredMessage('oc_group', 'om_reply')).toBe(true);
+    expect(await restarted.stopMessage('oc_group', 'om_reply')).toBe(true);
+    expect(stopTurn).toHaveBeenCalledOnce();
+    expect(stopTurn).toHaveBeenCalledWith('native', 'original-turn', h.dir);
+    expect(h.reply).toHaveBeenCalledOnce();
+  } finally { await restarted.stop(); await h.catalog.flush(); await h.sessions.flush(); }
 });
 
 it.each(['different-job', 'wrong-cwd', 'archived', 'interrupted'] as const)('does not reattach an interrupted card to %s native history', async mismatch => {

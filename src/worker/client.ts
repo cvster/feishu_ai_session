@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { JobSnapshot, WorkerCapabilities, WorkerEndpoint, WorkerErrorCode, WorkerHealth, WorkerJob, WorkerManifest, WorkerSessionHistory, WorkerSubmission } from './protocol';
+import type { JobSnapshot, WorkerCapabilities, WorkerEndpoint, WorkerErrorCode, WorkerHealth, WorkerJob, WorkerJobListUpdate, WorkerManifest, WorkerSessionHistory, WorkerSubmission } from './protocol';
 import type { ToolSession } from '../tools/types';
 
 export type HealthDetails = Omit<WorkerHealth, 'version' | 'toolId' | 'sourceId' | 'botAppId'>;
@@ -34,11 +34,21 @@ export class WorkerRequestError extends Error {
 }
 /** A worker writes a fresh random token on every start, so url+token names one process. */
 const VERIFIED_HEALTH_TTL_MS = 5_000;
+const endpointKey = (endpoint: WorkerEndpoint): string => `${endpoint.url}\n${endpoint.token}`;
+const IDENTITY_MISMATCH = '执行服务的工具、账户目录、会话格式或飞书应用不匹配';
+
+interface JobListCache {
+  key: string;
+  cursor?: string;
+  jobs: Map<string, WorkerJob>;
+  loading?: Promise<WorkerJob[]>;
+}
 
 export class WorkerClient {
   private sessionRoster?: { at: number; ids: Set<string> };
   private verified?: { key: string; at: number; health: WorkerHealth };
   private rosterLoading?: Promise<ToolSession[]>;
+  private jobList?: JobListCache;
   constructor(readonly stateDir: string, readonly sourceId: string, readonly botAppId: string, readonly toolId = 'claude',
     private readonly expectedManifest?: Pick<WorkerManifest, 'nativeField' | 'sessionKind'>) {}
   private matchesIdentity(value: WorkerHealth | undefined): value is WorkerHealth {
@@ -55,7 +65,7 @@ export class WorkerClient {
   }
   /** Every call is identity-checked; a restarted worker has a new token and is re-verified. */
   private async verifiedHealth(endpoint: WorkerEndpoint, mismatch = 'Worker identity changed or unavailable'): Promise<WorkerHealth> {
-    const key = `${endpoint.url}\n${endpoint.token}`;
+    const key = endpointKey(endpoint);
     if (this.verified?.key === key && Date.now() - this.verified.at < VERIFIED_HEALTH_TTL_MS) return this.verified.health;
     this.verified = undefined;
     const identity = await fetch(`${endpoint.url}/health`, { headers: { Authorization: `Bearer ${endpoint.token}` }, signal: AbortSignal.timeout(2000) });
@@ -68,6 +78,9 @@ export class WorkerClient {
   private async request<T>(path: string, body?: unknown, timeoutMs = 15_000): Promise<T> {
     const endpoint = await this.endpoint();
     await this.verifiedHealth(endpoint);
+    return this.requestEndpoint(endpoint, path, body, timeoutMs);
+  }
+  private async requestEndpoint<T>(endpoint: WorkerEndpoint, path: string, body?: unknown, timeoutMs = 15_000): Promise<T> {
     let result: Response;
     try {
       result = await fetch(`${endpoint.url}${path}`, { method: body === undefined ? 'GET' : 'POST',
@@ -79,7 +92,7 @@ export class WorkerClient {
     return value as T;
   }
   async health(): Promise<HealthDetails> {
-    const value = await this.verifiedHealth(await this.endpoint(), '执行服务的工具、账户目录、会话格式或飞书应用不匹配');
+    const value = await this.verifiedHealth(await this.endpoint(), IDENTITY_MISMATCH);
     const { version: _version, toolId: _toolId, sourceId: _sourceId, botAppId: _botAppId, ...details } = value;
     return details;
   }
@@ -131,7 +144,30 @@ export class WorkerClient {
   async answer(id: string, questionId: string, answers: import('../session/codex-user-input').CodexInputAnswers): Promise<boolean> {
     return (await this.request<{ accepted: boolean }>(`/sessions/${encodeURIComponent(id)}/answer`, { questionId, answers }, 60_000)).accepted;
   }
-  async list(): Promise<WorkerJob[]> { await this.health(); return this.request('/jobs'); }
+  async list(): Promise<WorkerJob[]> {
+    const endpoint = await this.endpoint();
+    const key = endpointKey(endpoint);
+    const cache: JobListCache = this.jobList?.key === key ? this.jobList : (this.jobList = { key, jobs: new Map() });
+    cache.loading ??= this.refreshJobList(endpoint, cache).finally(() => { cache.loading = undefined; });
+    return (await cache.loading).slice();
+  }
+  private async refreshJobList(endpoint: WorkerEndpoint, cache: JobListCache): Promise<WorkerJob[]> {
+    await this.verifiedHealth(endpoint, IDENTITY_MISMATCH);
+    const value = await this.requestEndpoint<WorkerJob[] | WorkerJobListUpdate>(endpoint, `/jobs?cursor=${encodeURIComponent(cache.cursor ?? '')}`);
+    if (Array.isArray(value)) {
+      cache.cursor = undefined;
+      cache.jobs.clear();
+      return value;
+    }
+    if (typeof value?.reset !== 'boolean' || typeof value.cursor !== 'string' || !value.cursor ||
+        !Array.isArray(value.jobs) || value.jobs.some(job => typeof job?.id !== 'string') || (!value.reset && !cache.cursor)) {
+      throw new Error('Invalid worker job list');
+    }
+    if (value.reset) cache.jobs.clear();
+    for (const job of value.jobs) cache.jobs.set(job.id, job);
+    cache.cursor = value.cursor;
+    return [...cache.jobs.values()];
+  }
   async models(cwd?: string): Promise<import('../agent/models').ModelOption[]> {
     const health = await this.health();
     if (health.capabilities && !health.capabilities.models) this.unsupported();

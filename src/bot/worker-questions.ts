@@ -31,6 +31,8 @@ export async function startWorkerQuestions(deps: {
     }
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   let stopped = false, tail = Promise.resolve(), running: Promise<void> | undefined;
+  let answerRevision = 0;
+  const answerRevisions = new WeakMap<QuestionRecord, number>();
   const save = () => writeFileAtomic(path, JSON.stringify({ version: 1, entries: [...stored] }), { mode: 0o600 });
   const serialize = (fn: () => Promise<void>) => { const next = tail.then(fn); tail = next.catch(error => log.warn('worker-input', 'failed', { toolId: deps.tool.id, error: String(error) })); return next; };
   const active = (scope: string, nativeId: string) => {
@@ -57,43 +59,50 @@ export async function startWorkerQuestions(deps: {
     return [...deps.controls.toolBindings?.entries() ?? []].filter(([scope, binding]) => /^oc_[A-Za-z0-9]+$/.test(scope) &&
       active(scope, nativeId) && !binding.linkedSource && !binding.auxiliaryWorkgroup && !deps.controls.auxiliary?.isAuxiliary(scope)).map(([scope]) => scope);
   };
-  const tick = () => running ??= serialize(async () => {
+  const reconcile = async (id: string, questions: WorkerQuestion[], revision: number) => {
     if (stopped) return;
+    const live = new Map(questions.filter(question => question.request.threadId === id).map(question => [question.id, question]));
+    const answeredDuringRead = (record: QuestionRecord) => (answerRevisions.get(record) ?? 0) > revision;
+    for (const [key, record] of stored) if (record.request.threadId === id && !live.has(key) && !answeredDuringRead(record) && ['waiting', 'unavailable', 'disconnected'].includes(record.status)) {
+      record.status = 'resolved'; await save(); await render(record);
+    }
+    for (const question of live.values()) {
+      if (stopped) return;
+      let record = stored.get(question.id);
+      if (record && (record.request.threadId !== id || answeredDuringRead(record))) continue;
+      if (!record) { record = { request: question.request, status: question.available ? 'waiting' : 'unavailable', deliveries: [] }; stored.set(question.id, record); }
+      record.request = question.request;
+      if (record.status === 'submitted' && question.request.kind === 'async' && question.available && question.request.answeredQuestionIds?.length && question.request.answeredQuestionIds.length < question.request.questions.length) record.status = 'waiting';
+      if (['waiting', 'unavailable', 'disconnected'].includes(record.status)) record.status = question.available ? 'waiting' : 'unavailable';
+      for (const scope of scopesFor(id, question)) {
+        let delivery = record.deliveries.find(item => item.scope === scope);
+        if (!delivery) { delivery = { scope, token: randomBytes(24).toString('hex'), cardId: '', messageId: '', sequence: 0 }; record.deliveries.push(delivery); await save(); }
+        if (!delivery.messageId) {
+          if (delivery.sendingAt && Date.now() - delivery.sendingAt > 55 * 60_000) continue;
+          if (!delivery.cardId) { delivery.cardId = (await deps.channel.createCard(card(record, delivery))).cardId; await save(); }
+          delivery.sendingAt ??= Date.now(); await save();
+          if (!active(scope, id) || stopped) continue;
+          const uuid = createHash('sha256').update(JSON.stringify([deps.tool.id, deps.tool.sourceId, question.id, scope])).digest('hex').slice(0, 48);
+          const response = await deps.channel.rawClient.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: {
+            receive_id: scope.split(':')[0]!, msg_type: 'interactive', uuid, content: JSON.stringify({ type: 'card', data: { card_id: delivery.cardId } }),
+          } });
+          if (response.code || !response.data?.message_id) throw new Error('Question delivery not acknowledged');
+          delivery.messageId = response.data.message_id; delivery.lastStatus = record.status; await save();
+        }
+      }
+      await render(record);
+    }
+  };
+  const tick = () => running ??= (async () => {
     const ids = new Set([...deps.controls.toolBindings?.entries() ?? []].filter(([scope, binding]) => binding.nativeId && active(scope, binding.nativeId)).map(([, binding]) => binding.nativeId!));
     for (const id of ids) {
+      if (stopped) return;
+      const revision = answerRevision;
       let questions: WorkerQuestion[];
       try { questions = await deps.client.questions(id); } catch { continue; }
-      const live = new Map(questions.map(question => [question.id, question]));
-      for (const [key, record] of stored) if (record.request.threadId === id && !live.has(key) && ['waiting', 'unavailable', 'disconnected'].includes(record.status)) {
-        record.status = 'resolved'; await save(); await render(record);
-      }
-      for (const question of questions) {
-        if (stopped || question.request.threadId !== id) continue;
-        let record = stored.get(question.id);
-        if (!record) { record = { request: question.request, status: question.available ? 'waiting' : 'unavailable', deliveries: [] }; stored.set(question.id, record); }
-        record.request = question.request;
-        if (record.status === 'submitted' && question.request.kind === 'async' && question.available && question.request.answeredQuestionIds?.length && question.request.answeredQuestionIds.length < question.request.questions.length) record.status = 'waiting';
-        if (['waiting', 'unavailable', 'disconnected'].includes(record.status)) record.status = question.available ? 'waiting' : 'unavailable';
-        for (const scope of scopesFor(id, question)) {
-          let delivery = record.deliveries.find(item => item.scope === scope);
-          if (!delivery) { delivery = { scope, token: randomBytes(24).toString('hex'), cardId: '', messageId: '', sequence: 0 }; record.deliveries.push(delivery); await save(); }
-          if (!delivery.messageId) {
-            if (delivery.sendingAt && Date.now() - delivery.sendingAt > 55 * 60_000) continue;
-            if (!delivery.cardId) { delivery.cardId = (await deps.channel.createCard(card(record, delivery))).cardId; await save(); }
-            delivery.sendingAt ??= Date.now(); await save();
-            if (!active(scope, id) || stopped) continue;
-            const uuid = createHash('sha256').update(JSON.stringify([deps.tool.id, deps.tool.sourceId, question.id, scope])).digest('hex').slice(0, 48);
-            const response = await deps.channel.rawClient.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: {
-              receive_id: scope.split(':')[0]!, msg_type: 'interactive', uuid, content: JSON.stringify({ type: 'card', data: { card_id: delivery.cardId } }),
-            } });
-            if (response.code || !response.data?.message_id) throw new Error('Question delivery not acknowledged');
-            delivery.messageId = response.data.message_id; delivery.lastStatus = record.status; await save();
-          }
-        }
-        await render(record);
-      }
+      await serialize(() => reconcile(id, questions, revision));
     }
-  }).finally(() => { running = undefined; });
+  })().finally(() => { running = undefined; });
   const timer = setInterval(() => void tick().catch(() => {}), deps.intervalMs ?? 2000); timer.unref();
   void tick().catch(() => {});
   return {
@@ -104,15 +113,20 @@ export async function startWorkerQuestions(deps: {
       if (!pair || stopped) throw new Error('问题已失效');
       const [id, record] = pair;
       if (!active(scope, record.request.threadId) || !['waiting', 'unavailable', 'disconnected'].includes(record.status)) throw new Error('问题已结束或回答已提交');
-      const current = (await deps.client.questions(record.request.threadId)).find(question => question.id === id);
+      const current = (await deps.client.questions(record.request.threadId)).find(question => question.id === id && question.request.threadId === record.request.threadId);
       if (!current?.available || !scopesFor(record.request.threadId, current).includes(scope)) throw new Error('当前问题不可回答，请在工具界面查看');
       const answers = codexAnswersFromForm(current.request, form ?? {});
-      record.status = 'submitting'; await save(); await render(record);
       try {
-        const accepted = await deps.client.answer(record.request.threadId, id, answers);
-        record.status = accepted ? 'submitted' : 'resolved';
-      } catch (error) { record.status = 'unconfirmed'; await save(); await render(record); throw error; }
-      await save(); await render(record);
+        record.status = 'submitting'; await save(); await render(record);
+        try {
+          const accepted = await deps.client.answer(record.request.threadId, id, answers);
+          record.status = accepted ? 'submitted' : 'resolved';
+        } catch (error) { record.status = 'unconfirmed'; await save(); await render(record); throw error; }
+        await save(); await render(record);
+      } finally {
+        // Poll results fetched before this action finishes may describe older partial answers.
+        answerRevisions.set(record, ++answerRevision);
+      }
     }); },
     async stop() { if (stopped) return; stopped = true; clearInterval(timer); await running; await tail; await save(); },
   };

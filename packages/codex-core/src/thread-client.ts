@@ -47,6 +47,8 @@ export interface CodexThreadSnapshot {
   turns: CodexThreadTurn[];
 }
 
+type CodexThreadMetadata = Omit<CodexThreadSnapshot, 'turns'>;
+
 export interface CodexThreadRevision {
   id: string;
   updatedAtMs: number;
@@ -84,7 +86,10 @@ interface PendingRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
-class CodexRpcError extends Error { override name = 'CodexRpcError'; }
+class CodexRpcError extends Error {
+  override name = 'CodexRpcError';
+  constructor(message: string, readonly code?: number) { super(message); }
+}
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 
@@ -104,6 +109,7 @@ export class CodexThreadReader {
   private readonly terminalVerifier = new CodexTurnTerminalVerifier();
   private stopped = false;
   private generation = 0;
+  private turnPaginationUnsupported = false;
   private readonly inputs = new Set<CodexRequestId>();
   private readonly joined = new Set<string>();
   private readonly notificationWaiters = new Set<{
@@ -176,6 +182,46 @@ export class CodexThreadReader {
     if (typeof status?.type !== 'string') return;
     return { type: status.type, ...(Array.isArray(status.activeFlags)
       ? { activeFlags: status.activeFlags.filter((value): value is string => typeof value === 'string') } : {}) };
+  }
+
+  async readThreadMetadata(threadId: string): Promise<CodexThreadMetadata> {
+    const { thread } = await this.rpc('thread/read', { threadId, includeTurns: false });
+    const snapshot = normalizeCodexThreadSnapshot({ ...recordValue(thread), turns: [] });
+    if (!snapshot || snapshot.id !== threadId) throw new Error('thread/read returned mismatched metadata');
+    const { turns: _turns, ...metadata } = snapshot;
+    return metadata;
+  }
+
+  async readLatestThreadTurn(metadata: CodexThreadMetadata): Promise<CodexThreadSnapshot> {
+    if (metadata.status && !this.turnPaginationUnsupported) {
+      try {
+        const { data } = await this.rpc('thread/turns/list', {
+          threadId: metadata.id, limit: 1, sortDirection: 'desc', itemsView: 'full',
+        });
+        const snapshot = normalizeCodexThreadSnapshot({ ...metadata, turns: data });
+        const turn = snapshot?.turns[0];
+        if (snapshot && Array.isArray(data) && (data.length === 0 ||
+          (data.length === 1 && turn && recordValue(data[0])?.itemsView === 'full'))) {
+          // Full-page items include live async questions even when there is no waiting flag.
+          if (turn?.status === 'inProgress') return { ...metadata, turns: [turn] };
+          const recovered = await this.terminalVerifier.recoverMissingTurns({ ...metadata, turns: snapshot.turns });
+          if (metadata.status.type !== 'active' || recovered.at(-1)?.status === 'inProgress')
+            return { ...metadata, turns: recovered.slice(-1) };
+        }
+      } catch (error) {
+        if (!(error instanceof CodexRpcError)) throw error;
+        // Older Codex releases reject the unknown method as an invalid request.
+        if (error.code === -32601 || (error.code === -32600 && error.message.startsWith('Invalid request: unknown variant `thread/turns/list`'))) {
+          this.turnPaginationUnsupported = true;
+        } else if (error.code !== -32602 && !(error.code === -32600 &&
+          /^thread \S+ is not materialized yet; thread\/turns\/list is unavailable/.test(error.message))) {
+          throw error;
+        }
+      }
+    }
+    const snapshot = await this.readThread(metadata.id);
+    if (snapshot.id !== metadata.id) throw new Error('thread/read returned mismatched thread');
+    return { ...snapshot, turns: snapshot.turns.slice(-1) };
   }
 
   /** Rejoin ONLY an already-loaded thread in the SAME daemon. No overrides. */
@@ -539,7 +585,7 @@ export class CodexThreadReader {
     const response = await this.requestRaw(id, method, params);
     if (response.error) {
       const error = recordValue(response.error);
-      throw new CodexRpcError(stringValue(error?.message) ?? `${method} rejected`);
+      throw new CodexRpcError(stringValue(error?.message) ?? `${method} rejected`, typeof error?.code === 'number' ? error.code : undefined);
     }
     return response;
   }
@@ -661,6 +707,7 @@ export class CodexThreadReader {
 
   private reset(error: Error): void {
     this.generation++;
+    this.turnPaginationUnsupported = false;
     this.inputs.clear();
     this.joined.clear();
     this.options.onDisconnect?.();

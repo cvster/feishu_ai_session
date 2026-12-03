@@ -55,6 +55,7 @@ export interface NativeTurnSyncDeps {
 }
 const keyFor = (scope: string, sourceId: string, id: string) => JSON.stringify([scope, sourceId, id]);
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+const MAX_RETAINED_TURNS = 300;
 
 /** Mirrors external native inputs/replies, never submits a prompt or writes to an FF audience.
  * Worker-origin replies retain their existing sole writer and are skipped here.
@@ -209,21 +210,28 @@ export async function startNativeTurnSync(deps: NativeTurnSyncDeps) {
           // (including completion notification), alongside historical replay.
           const tail = snapshot.turns.at(-1);
           const liveTail = initial && entry.recentTurnReplayCount && tail && !tail.bridge && tail.state.terminal === 'running' ? tail.id : undefined;
+          const retained = Object.values(binding.turns);
+          const historicalCutoff = retained.length >= MAX_RETAINED_TURNS
+            ? retained.reduce((cutoff, delivery) => Math.min(cutoff, delivery.createdAtMs), binding.baselineAtMs)
+            : -Infinity;
           // Persist the complete replay plan before sending or consuming the
           // marker. A failed send/restart resumes these deliveries, not a new
           // history replay that could also pick up the worker's current turn.
-          let changed = initial;
+          let added = 0;
           for (const turn of snapshot.turns) {
             if (!Number.isFinite(turn.createdAtMs)) continue;
-            let delivery = binding.turns[turn.id];
-            if (!delivery) {
-              changed = true;
-              delivery = binding.turns[turn.id] = { createdAtMs: turn.createdAtMs, sequence: 0,
-                replay: replay.has(turn.id), skipped: !replay.has(turn.id) && turn.id !== liveTail &&
-                  (turn.bridge || (turn.createdAtMs <= binding.baselineAtMs && (initial || turn.state.terminal !== 'running'))) };
-            }
+            if (binding.turns[turn.id]) continue;
+            const replayed = replay.has(turn.id);
+            const isRunning = turn.state.terminal === 'running';
+            const skipped = !replayed && turn.id !== liveTail &&
+              (turn.bridge || (turn.createdAtMs <= binding.baselineAtMs && (initial || !isRunning)));
+            // A full ledger already covers this part of history. Keep its
+            // existing rows at the boundary when timestamps are equal.
+            if (skipped && !isRunning && turn.createdAtMs <= historicalCutoff) continue;
+            binding.turns[turn.id] = { createdAtMs: turn.createdAtMs, sequence: 0, replay: replayed, skipped };
+            added++;
           }
-          if (changed) await save();
+          if (initial || added) await save();
           if (entry.recentTurnReplayCount && deps.catalog.clearRecentTurnReplay(scope, id, toolId, deps.sourceId)) await deps.catalog.flush();
           for (const turn of snapshot.turns) {
             const delivery = binding.turns[turn.id];
@@ -244,8 +252,10 @@ export async function startNativeTurnSync(deps: NativeTurnSyncDeps) {
               log.info(phase, 'card-expired', { scope, sessionId: id, turnId: turn.id, messageId: delivery.messageId });
             }
           }
+          const excess = retained.length + added - MAX_RETAINED_TURNS;
+          if (excess <= 0) continue;
           const old = Object.entries(binding.turns).sort((a, b) => a[1].createdAtMs - b[1].createdAtMs);
-          for (const [turnId, delivery] of old.slice(0, -300)) {
+          for (const [turnId, delivery] of old.slice(0, excess)) {
             binding.baselineAtMs = Math.max(binding.baselineAtMs, delivery.createdAtMs); delete binding.turns[turnId];
           }
         }
