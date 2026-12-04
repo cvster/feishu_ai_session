@@ -766,7 +766,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     await migrateMirrorLedger(join(deps.appPaths.profileDir, `${tool.id}-turn-sync.json`), join(deps.appPaths.profileDir, `${tool.id}-native-turn-sync.json`), tool.id, tool.sourceId, sessionCatalog);
     nativeSyncs.set(tool.id, await startNativeTurnSync({
       channel, controls, catalog: sessionCatalog, toolId: tool.id, displayName: tool.label, sourceId: tool.sourceId,
-      statePath: join(deps.appPaths.profileDir, `${tool.id}-native-turn-sync.json`), replyFolding,
+      statePath: join(deps.appPaths.profileDir, `${tool.id}-native-turn-sync.json`), replyFolding, initialSync: 'background',
       ...(health.capabilities.sessionListAuthoritative ? { available: (id: string) => workerTool.client.sessionAvailable(id) } : {}),
       reader: { read: id => workerTool.client.conversation(id), close: async () => {},
         ...(health.capabilities.nativeTurnStop ? { stopTurn: async (id: string, turnId: string) => {

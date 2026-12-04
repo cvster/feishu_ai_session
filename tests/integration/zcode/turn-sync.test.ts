@@ -38,13 +38,29 @@ async function fixture(stoppable = false) {
   const channel = { createCard: vi.fn(async () => ({ cardId: 'card_one' })), updateCardById: vi.fn(async () => {}), rawClient: { im: { v1: { message: { create } } } } } as unknown as LarkChannel;
   const statePath = join(dir, 'sync.json');
   let clock = 1000;
-  const start = async () => {
+  const start = async (initialSync?: 'background') => {
     const sync = await startNativeTurnSync({ toolId: 'zcode', displayName: 'ZCode', channel, controls, catalog, sourceId: 'local-zcode', reader,
-      statePath, intervalMs: 60_000, now: () => clock });
+      statePath, initialSync, intervalMs: 60_000, now: () => clock });
     cleanup.push(() => sync.stop()); return sync;
   };
   return { add, bindings, catalog, controls, snapshot, reader, stopNative, create, channel, statePath, start, advance: (at: number) => { clock = at; } };
 }
+
+it('returns its monitor before the initial scan finishes when requested by bridge startup', async () => {
+  const h = await fixture();
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  h.reader.read.mockImplementationOnce(async () => { await blocked; return projectZcodeConversation(h.snapshot); });
+  const attached = vi.fn();
+  const startup = h.start('background').then(sync => { attached(); return sync; });
+  try {
+    await vi.waitFor(() => expect(h.reader.read).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(attached).toHaveBeenCalledOnce(), { timeout: 250 });
+  } finally {
+    release();
+    await startup;
+  }
+});
 
 it('folds the previous desktop reply after the newest mirrored reply finishes', async () => {
   const h = await fixture();

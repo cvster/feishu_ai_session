@@ -56,6 +56,7 @@ export interface NativeTurnSyncDeps {
   ready?(): Promise<boolean>;
   available?(id: string): Promise<boolean>;
   intervalMs?: number;
+  initialSync?: 'background';
   now?(): number;
   nameSync?: Pick<SessionNameSync, 'observe'>;
   replyFolding?: ReplyFolding;
@@ -325,7 +326,8 @@ export async function startNativeTurnSync(deps: NativeTurnSyncDeps) {
     return running ??= sync().then(() => {}).catch(error => log.fail(phase, error)).finally(() => { running = undefined; });
   };
   const timer = setInterval(() => { if (health.due()) void runNow(); }, deps.intervalMs ?? 2000); timer.unref?.();
-  await runNow();
+  const firstSync = runNow();
+  if (deps.initialSync !== 'background') await firstSync;
   return {
     runNow,
     async refreshMessage(scope: string, messageId: string): Promise<boolean> {
