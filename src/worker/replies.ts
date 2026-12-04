@@ -16,6 +16,8 @@ import { log } from '../core/logger';
 import { PollHealth } from '../core/poll-health';
 import { publishCards, checkSendWindow, deliveryUuid, sendDeliveryMessage, SendWindowExpiredError, type CardPart } from '../card/multipart';
 import { notifyCompletion, type CompletionDelivery } from '../bot/completion-notification';
+import { ReplyFolding, replyFoldKey } from '../card/reply-folding';
+import { FeishuCardUpdateError } from '../card/transport';
 import { DurableAgentAdapter } from './adapter';
 import { isJobActive, isJobWaiting, type RunDelivery, type WorkerJob } from './protocol';
 import { nativeSessionFields } from '../tools/definitions';
@@ -36,8 +38,14 @@ interface ReplyDelivery extends CompletionDelivery {
   finished?: boolean;
   controlsVersion?: number;
   textLayoutVersion?: number;
-  auxiliaryLayoutVersion?: number;
   auxiliaryPreviousReply?: boolean;
+  replyFolded?: boolean;
+  replyCompleted?: boolean;
+  foldTrigger?: boolean;
+  foldPredecessor?: string;
+  foldPending?: boolean;
+  foldNativeId?: string;
+  foldExpired?: boolean;
   skipped?: boolean;
   pausedAt?: number;
   completionPausedAt?: number;
@@ -56,6 +64,7 @@ export interface WorkerRepliesDeps {
   catalog: SessionCatalog;
   activeRuns: ActiveRuns;
   statePath: string;
+  replyFolding?: ReplyFolding;
   intervalMs?: number;
   renderOptions?(job: WorkerJob): RunCardRenderOptions;
   onReady?(jobs: WorkerJob[]): Promise<void>;
@@ -63,6 +72,7 @@ export interface WorkerRepliesDeps {
 
 /** Sole worker IM reply writer; reconstructs output from the worker journal. */
 export async function startWorkerReplies(deps: WorkerRepliesDeps) {
+  const folding = deps.replyFolding ?? new ReplyFolding();
   let deliveries: Record<string, ReplyDelivery> = {};
   // One bounded repair window on upgrade; subsequent restarts retain the same cutoff.
   let sharedMirrorSince = Date.now() - 2 * 60 * 60_000;
@@ -79,8 +89,17 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
   const nativeCache = new Map<string, { at: number; value: Promise<NativeConversationSnapshot | undefined> }>();
   const refreshKeys = new Set<string>();
   const deliveryScopes = new Map<string, string>();
-  const latestSharedReplies = new Map<string, { id: string; createdAt: number }>();
-  const newerReply = (a: { id: string; createdAt: number }, b: { id: string; createdAt: number }) => a.createdAt > b.createdAt || a.createdAt === b.createdAt && a.id > b.id;
+  const foldKey = (scope: string, nativeId: string) => replyFoldKey(scope, deps.adapter.id, deps.adapter.client.sourceId, nativeId);
+  function observeFinished(key: string, job: WorkerJob, delivery: ReplyDelivery | undefined, completedNow = false): boolean {
+    if (!delivery?.messageId || !(delivery.replyCompleted || delivery.finished) || delivery.skipped || delivery.pausedAt !== undefined) return false;
+    const predecessor = folding.observe(key, { messageId: delivery.messageId,
+      createdAt: job.queue?.dispatchedAt ?? job.createdAt, sentAt: delivery.sendingSince,
+      triggersFold: delivery.foldTrigger, predecessor: delivery.foldPredecessor,
+      folded: delivery.replyFolded || delivery.foldExpired || delivery.mode !== 'card' }, completedNow);
+    if (predecessor) delivery.foldPredecessor = predecessor;
+    return !delivery.replyFolded && !delivery.foldExpired && delivery.mode === 'card' &&
+      (delivery.foldPending === true || folding.shouldFold(key, delivery.messageId));
+  }
   async function nativeConversation(nativeId: string, force = false) {
     const cached = nativeCache.get(nativeId);
     if (!force && cached && Date.now() - cached.at < 15_000) return cached.value;
@@ -113,13 +132,6 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
     const jobs = await deps.adapter.client.list();
     // Intake/reconciliation must not wait behind an IM publish request.
     if (!stopped) await deps.onReady?.(jobs);
-    latestSharedReplies.clear();
-    for (const job of jobs) {
-      const scope = job.options.delivery?.scope, delivered = deliveries[job.id];
-      if (!scope || !delivered?.messageId || delivered.skipped || !deps.controls.auxiliary?.isAuxiliary(scope)) continue;
-      const previous = latestSharedReplies.get(scope);
-      if (!previous || newerReply(job, previous)) latestSharedReplies.set(scope, { id: job.id, createdAt: job.createdAt });
-    }
     for (const [id, cached] of nativeCache) if (Date.now() - cached.at > 60_000) nativeCache.delete(id);
     for (const job of jobs) {
       const scope = job.options.delivery?.scope;
@@ -135,17 +147,19 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
       try { await publish(job); } catch (error) { log.warn('worker-replies', 'publish-failed', { toolId: deps.adapter.id, jobId: job.id, error: error instanceof Error ? error.message : String(error) }); }
       try {
         const scope = sharedJobPersonalScope(deps.controls, deps.catalog, job);
-        if (!scope || (!isJobActive(job) && job.createdAt < sharedMirrorSince)) continue;
+        if (!scope) continue;
         const binding = deps.controls.toolBindings!.get(scope)!;
         const boundAt = deps.catalog.entries().find(r => r.scopeId === scope && r.status === 'active' &&
           (r.threadId ?? r.sessionId) === binding.nativeId)?.boundAt;
         if (boundAt && job.createdAt < boundAt) continue;
         const key = `shared-reply:${job.id}:${deliveryUuid(JSON.stringify([scope, binding.toolId, binding.sourceId, binding.nativeId]))}`;
         const delivery = deliveries[key];
-        if (delivery?.pausedAt !== undefined || delivery?.finished && delivery.controlsVersion === 1) continue;
-        const messages = await namedSharedMessages(deps.controls, deps.channel, job);
-        if (!messages.length) continue;
-        const input = messages.map(m => `${m.senderName}：\n${m.content}`).join('\n\n');
+        if (delivery?.pausedAt !== undefined || (!delivery && !isJobActive(job) && job.createdAt < sharedMirrorSince)) continue;
+        if (delivery?.finished && delivery.controlsVersion === 1 &&
+            (!binding.nativeId || !observeFinished(foldKey(scope, binding.nativeId), job, delivery))) continue;
+        const messages = delivery?.inputMessageId ? undefined : await namedSharedMessages(deps.controls, deps.channel, job);
+        if (messages && !messages.length) continue;
+        const input = messages?.map(m => `${m.senderName}：\n${m.content}`).join('\n\n') ?? '';
         await publish(job, { scope, key, input });
       } catch (error) { log.warn('worker-replies', 'shared-mirror-failed', { toolId: deps.adapter.id, jobId: job.id, error: error instanceof Error ? error.message : String(error) }); }
     }
@@ -193,14 +207,14 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
       recovered.set(job.id, { handle: deps.activeRuns.register(target.scope, run), scope: target.scope });
     }
     const auxiliary = !mirror && deps.controls.auxiliary?.isAuxiliary(target.scope) === true;
-    const latest = latestSharedReplies.get(target.scope);
-    const auxiliaryPreviousReply = auxiliary && !!latest && newerReply(latest, job);
     const previousDelivery = deliveries[ledgerKey];
     if (previousDelivery?.skipped) return;
     deliveryScopes.set(ledgerKey, target.scope);
     if (previousDelivery?.pausedAt !== undefined && (previousDelivery.finished || isJobActive(job) ||
         (!auxiliary && !previousDelivery.nativeRecovery))) return;
-    const layoutChanged = auxiliary && (!previousDelivery?.finished || !!previousDelivery.messageId) && (previousDelivery?.auxiliaryLayoutVersion !== 1 || previousDelivery.auxiliaryPreviousReply !== auxiliaryPreviousReply);
+    const oldNativeId = previousDelivery?.foldNativeId ?? originalNative;
+    const layoutChanged = binding.nativeId && oldNativeId === binding.nativeId
+      ? observeFinished(foldKey(target.scope, binding.nativeId), job, previousDelivery) : false;
     const repairControls = previousDelivery?.mode === 'card' && previousDelivery.controlsVersion !== 1;
     const nativeTurn = binding.nativeId ? await recoveryTurn(job, previousDelivery, binding.nativeId, layoutChanged) : undefined;
     deps.controls.messageQueue?.observeReply?.(target.scope, `worker:${target.scope}:${job.id}`, job.createdAt,
@@ -216,8 +230,10 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
     if (previousDelivery?.finished && !repairControls && !nativeTurn && !forceRefresh) return;
     const snapshot = await deps.adapter.client.snapshot(job.id);
     const init = snapshot.events.find(row => row.event.type === 'system' && (row.event.sessionId || row.event.threadId))?.event;
+    const deliveryNativeId = init?.type === 'system' ? init.sessionId ?? init.threadId ?? binding.nativeId : binding.nativeId;
     if (mirror && init?.type === 'system' && (init.sessionId ?? init.threadId) !== binding.nativeId) return;
     if (init?.type === 'system' && (init.sessionId || init.threadId) && (binding.nativeId !== (init.sessionId ?? init.threadId) || !binding.nativeCreated)) {
+      if ((previousDelivery?.finished || previousDelivery?.replyCompleted) && binding.nativeId !== (init.sessionId ?? init.threadId)) return;
       const sessionId = (init.sessionId ?? init.threadId)!;
       deps.controls.toolBindings!.set(target.scope, { ...binding, nativeId: sessionId, nativeCreated: true });
       deps.sessions.set(target.scope, sessionId, job.options.cwd ?? '');
@@ -261,7 +277,7 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
     const active = () => !stopped && !deps.catalog.isScopeArchived(target.scope) &&
       (!mirror || sharedJobPersonalScope(deps.controls, deps.catalog, job) === mirror.scope) &&
       (!deps.controls.auxiliary?.isAuxiliary(target.scope) || deps.controls.auxiliary.isActive(target.scope)) &&
-      deps.controls.toolBindings?.get(target.scope)?.nativeId === (init?.type === 'system' ? init.sessionId ?? init.threadId ?? binding.nativeId : binding.nativeId) &&
+      deps.controls.toolBindings?.get(target.scope)?.nativeId === deliveryNativeId &&
       deps.controls.toolBindings?.get(target.scope)?.sourceId === target.sourceId &&
       deps.controls.toolBindings?.get(target.scope)?.toolId === deps.adapter.id;
     const webInput = !mirror && source.origin === 'web' ? deps.controls.workerInbox?.receipts(source.scope)
@@ -283,13 +299,26 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
     if (deps.controls.auxiliary?.isAuxiliary(target.scope)) await deps.controls.auxiliary.trackRun(target.scope, job.id, target.replyTo, !finished, target.operatorOpenId);
     const options = deps.renderOptions?.(mirror ? { ...job, options: { ...job.options, delivery: target } } : job);
     // Completed personal cards retain the same group controls as Codex. Active stops stay bound to their job token.
-    const card = renderCard(state, { ...options, ...(auxiliary ? { auxiliary: true, auxiliaryPreviousReply } : {}), queuedMessages, showStopButton: true, ...(finished || mirror || nativeTurn ? { signCallback: undefined } : {}) });
+    const collapseReply = finished && (layoutChanged || delivery.replyFolded === true);
+    const card = renderCard(state, { ...options, collapseReply,
+      ...(auxiliary ? { auxiliary: true, auxiliaryPreviousReply: delivery.auxiliaryPreviousReply } : {}),
+      queuedMessages, showStopButton: true, ...(finished || mirror || nativeTurn ? { signCallback: undefined } : {}) });
     // CardKit updates own the stream window across reconnects; avoid its 10-minute streaming timeout.
     (card as { config: { streaming_mode: boolean } }).config.streaming_mode = false;
     const text = renderText(state);
     const content = delivery.mode === 'card' ? undefined : JSON.stringify({ zh_cn: { title: '', content: [[{ tag: 'md', text: text || '正在执行…' }]] } });
     if (delivery.mode === 'card') {
-      await publishCards({ channel: deps.channel, target, card, delivery, key: messageKey, save, active, tailCount: queuedMessages.length ? queuedMessages.length + 2 : undefined, force: repairControls || forceRefresh });
+      if (layoutChanged && !delivery.foldPending) { delivery.foldPending = true; await save(); }
+      try {
+        await publishCards({ channel: deps.channel, target, card, delivery, key: messageKey, save, active,
+          tailCount: queuedMessages.length ? queuedMessages.length + 2 : undefined, force: repairControls || forceRefresh, foldedReply: collapseReply });
+      } catch (error) {
+        if (!layoutChanged || !(error instanceof FeishuCardUpdateError) || error.code !== 200750) throw error;
+        delivery.foldExpired = true;
+        delete delivery.foldPending;
+        await save();
+        return;
+      }
     } else {
       if (!active()) return;
       if (!delivery.messageId) {
@@ -307,6 +336,19 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
         const response = await deps.channel.rawClient.im.v1.message.patch({ path: { message_id: delivery.messageId }, data: { content: content! } });
         if (response.code) throw new Error(`更新回复失败：${response.code} ${response.msg ?? ''}`);
       }
+    }
+    if (finished && delivery.messageId) {
+      const completedNow = !(delivery.replyCompleted || delivery.finished);
+      const foldChanged = delivery.mode === 'card' && delivery.replyFolded !== collapseReply;
+      if (completedNow) delivery.foldTrigger = true;
+      delivery.replyCompleted = true;
+      if (delivery.mode === 'card') delivery.replyFolded = collapseReply;
+      delete delivery.foldPending;
+      if (deliveryNativeId) {
+        delivery.foldNativeId = deliveryNativeId;
+        observeFinished(foldKey(target.scope, deliveryNativeId), job, delivery, completedNow);
+      }
+      if (completedNow || foldChanged) await save();
     }
     // Finished ledgers from earlier versions are not retroactively notified.
     const sourceBinding = deps.controls.toolBindings?.get(source.scope);
@@ -327,10 +369,6 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
     refreshKeys.delete(ledgerKey);
     delivery.lastEvent = lastEvent; delivery.pushedAt = Date.now(); delivery.finished = finished; delivery.controlsVersion = 1;
     if (finished) delivery.textLayoutVersion = 2;
-    if (auxiliary) {
-      delivery.auxiliaryLayoutVersion = 1; delivery.auxiliaryPreviousReply = auxiliaryPreviousReply;
-      if (delivery.messageId && (!latest || newerReply(job, latest))) latestSharedReplies.set(target.scope, { id: job.id, createdAt: job.createdAt });
-    }
     await save();
   }
   const runNow = (): Promise<void> => {

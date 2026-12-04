@@ -9,6 +9,10 @@ import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
 import { SessionCatalog } from '../../../src/session/catalog';
 import { SessionStore } from '../../../src/session/store';
 import { ActiveRuns } from '../../../src/bot/active-runs';
+import { startNativeTurnSync } from '../../../src/bot/native-turn-sync';
+import { ReplyFolding } from '../../../src/card/reply-folding';
+import { initialState, reduce } from '../../../src/card/run-state';
+import type { NativeConversationTurn } from '../../../src/agent/native-conversation';
 import type { Controls } from '../../../src/commands';
 
 async function repliesFixture(mode: 'card' | 'markdown' | 'text' = 'card', privateFF = false, tool: 'claude' | 'codex' = 'claude') {
@@ -28,7 +32,8 @@ async function repliesFixture(mode: 'card' | 'markdown' | 'text' = 'card', priva
     rawClient: { im: { v1: { message: { reply, patch } } } } } as unknown as LarkChannel;
   const activeRuns = new ActiveRuns();
   const statePath = join(h.dir, 'replies.json');
-  const start = () => startWorkerReplies({ adapter: h.adapter, channel, controls, catalog, sessions, activeRuns, statePath, intervalMs: 60_000, renderOptions: () => privateFF ? { auxiliary: true, auxiliaryScope: scope } : {} });
+  const start = (replyFolding?: ReplyFolding) => startWorkerReplies({ adapter: h.adapter, channel, controls, catalog, sessions, activeRuns,
+    statePath, replyFolding, intervalMs: 60_000, renderOptions: () => privateFF ? { auxiliary: true, auxiliaryScope: scope } : {} });
   const job = await h.client.submit({ requestKey: 'message-one', options: h.options });
   await vi.waitFor(async () => expect((await h.client.snapshot(job.id)).events.length).toBeGreaterThan(1));
   return { ...h, job, bindings, catalog, sessions, controls, activeRuns, channel, reply, patch, statePath, start };
@@ -368,19 +373,23 @@ it('does not mention the owner when a private auxiliary conversation finishes', 
 });
 
 
-it('keeps the latest long shared reply expanded, folds its predecessor only after a newer card is delivered, and retains that choice after restart', async () => {
-  const h = await repliesFixture('card', true); h.finish();
+it.each([false, true])('folds the previous card only after a newer reply completes and is delivered (shared=%s)', async shared => {
+  const h = await repliesFixture('card', shared); h.finish();
   await vi.waitFor(async () => expect((await h.client.snapshot(h.job.id)).job.status).toBe('completed'));
   const first = await h.client.snapshot(h.job.id);
-  const long = '正文'.repeat(600);
+  const long = '上一条回复。';
   first.events = first.events.filter(row => row.event.type !== 'text');
   first.events.splice(1, 0, { seq: 999, at: Date.now(), event: { type: 'text', delta: long } });
   const next = { ...first.job, id: 'newer-shared-reply', createdAt: first.job.createdAt + 100,
     options: { ...first.job.options, delivery: { ...first.job.options.delivery!, replyTo: 'om_next', messageIds: ['om_next'] } } };
+  const running = { ...next, status: 'running' as const };
   let listed = [first.job];
   vi.spyOn(h.client, 'list').mockImplementation(async () => listed);
-  vi.spyOn(h.client, 'snapshot').mockImplementation(async id => id === next.id ? { job: next, events: first.events.map(row => row.event.type === 'text'
-    ? { ...row, event: { type: 'text', delta: '最新回答：' + long } } : row) } : first);
+  vi.spyOn(h.client, 'snapshot').mockImplementation(async id => id === next.id ? {
+    job: listed.find(job => job.id === id)!,
+    events: first.events.filter(row => listed.includes(next) || row.event.type !== 'done').map(row => row.event.type === 'text'
+      ? { ...row, event: { type: 'text', delta: '最新回答。' } } : row),
+  } : first);
   let count = 0;
   vi.mocked(h.channel.createCard).mockImplementation(async () => ({ cardId: 'card-' + ++count }));
   h.reply.mockImplementation(async () => ({ code: 0, data: { message_id: 'message-' + count } }));
@@ -389,19 +398,82 @@ it('keeps the latest long shared reply expanded, folds its predecessor only afte
     await publisher.runNow();
     const updates = vi.mocked(h.channel.updateCardById);
     expect(JSON.stringify(updates.mock.calls.filter(([id]) => id === 'card-1').at(-1)![1])).not.toContain('collapsible_panel');
-    listed = [first.job, next];
-    h.reply.mockRejectedValueOnce(Error('new reply unavailable'));
+    listed = [first.job, running];
     await publisher.runNow();
     expect(JSON.stringify(updates.mock.calls.filter(([id]) => id === 'card-1').at(-1)![1])).not.toContain('collapsible_panel');
+    listed = [first.job, next];
+    updates.mockRejectedValueOnce(Error('final card update unavailable'));
+    await publisher.runNow();
+    expect(JSON.stringify(updates.mock.calls.filter(([id]) => id === 'card-1').at(-1)![1])).not.toContain('collapsible_panel');
+    if (!shared) {
+      h.controls.botOwnerId = 'ou_owner';
+      h.reply.mockRejectedValueOnce(Error('completion mention acknowledgement lost'));
+    }
     await publisher.runNow();
     expect(JSON.stringify(updates.mock.calls.filter(([id]) => id === 'card-1').at(-1)![1])).toContain('collapsible_panel');
     expect(JSON.stringify(updates.mock.calls.filter(([id]) => id === 'card-2').at(-1)![1])).not.toContain('collapsible_panel');
     await publisher.stop(); publisher = await h.start(); await publisher.runNow();
     expect(h.channel.createCard).toHaveBeenCalledTimes(2);
     const ledger = JSON.parse(await readFile(h.statePath, 'utf8')).deliveries;
-    expect(ledger[first.job.id]).toMatchObject({ auxiliaryPreviousReply: true, auxiliaryLayoutVersion: 1 });
-    expect(ledger[next.id]).toMatchObject({ auxiliaryPreviousReply: false, auxiliaryLayoutVersion: 1 });
+    expect(ledger[first.job.id]).toMatchObject({ replyFolded: true });
+    expect(ledger[next.id]).toMatchObject({ replyFolded: false });
+    expect(await publisher.refreshMessage(h.options.delivery!.scope, 'message-1')).toBe(true);
+    expect(JSON.stringify(updates.mock.calls.filter(([id]) => id === 'card-1').at(-1)![1])).toContain('collapsible_panel');
   } finally { await publisher.stop(); await h.catalog.flush(); await h.sessions.flush(); }
+});
+
+it('keeps a newly linked session when a legacy reply has no recorded native identity', async () => {
+  const h = await repliesFixture();
+  h.finish();
+  await vi.waitFor(async () => expect((await h.client.snapshot(h.job.id)).job.status).toBe('completed'));
+  const firstPublisher = await h.start();
+  await firstPublisher.runNow(); await firstPublisher.stop();
+  const ledger = JSON.parse(await readFile(h.statePath, 'utf8'));
+  expect(ledger.deliveries[h.job.id]).toMatchObject({ finished: true });
+  delete ledger.deliveries[h.job.id].foldNativeId;
+  await writeFile(h.statePath, JSON.stringify(ledger));
+  const first = await h.client.snapshot(h.job.id);
+  delete first.job.options.initialSessionId;
+  const next = { ...first.job, id: 'new-binding-reply', createdAt: Date.now() + 100,
+    options: { ...first.job.options, sessionId: 'new-native' } };
+  vi.spyOn(h.client, 'list').mockResolvedValue([first.job, next]);
+  const snapshot = vi.spyOn(h.client, 'snapshot').mockImplementation(async id => id === next.id ? { job: next,
+    events: first.events.map(row => row.event.type === 'system' ? { ...row, event: { ...row.event, sessionId: 'new-native' } } : row) } : first);
+  h.bindings.set('oc_group', { ...h.bindings.get('oc_group')!, nativeId: 'new-native', nativeCreated: true });
+  const publisher = await h.start();
+  try {
+    await publisher.runNow();
+    expect(h.bindings.get('oc_group')?.nativeId).toBe('new-native');
+    expect(snapshot.mock.calls.some(([id]) => id === first.job.id)).toBe(false);
+  } finally { await publisher.stop(); await h.catalog.flush(); await h.sessions.flush(); }
+});
+
+it('folds the previous Feishu reply when a newer desktop reply in the same session finishes', async () => {
+  const h = await repliesFixture();
+  const folding = new ReplyFolding();
+  let count = 0;
+  vi.mocked(h.channel.createCard).mockImplementation(async () => ({ cardId: 'card-' + ++count }));
+  Object.assign(h.channel.rawClient.im.v1.message, { create: async () => ({ code: 0, data: { message_id: 'om_native' } }) });
+  h.finish();
+  await vi.waitFor(async () => expect((await h.client.snapshot(h.job.id)).job.status).toBe('completed'));
+  const publisher = await h.start(folding);
+  await publisher.runNow();
+  expect(h.catalog.entries()).toContainEqual(expect.objectContaining({ scopeId: 'oc_group', sessionId: 'native', status: 'active' }));
+  const turns: NativeConversationTurn[] = [];
+  const native = await startNativeTurnSync({ toolId: 'claude', displayName: 'Claude', channel: h.channel, controls: h.controls,
+    catalog: h.catalog, sourceId: h.client.sourceId, statePath: join(h.dir, 'native.json'), replyFolding: folding, intervalMs: 60_000,
+    reader: { read: async id => ({ id, cwd: h.dir, archived: false, turns }), close: async () => {} } });
+  try {
+    turns.push({ id: 'new-native-turn', bridge: false, input: 'from desktop', createdAtMs: Date.now() + 100,
+      state: reduce(reduce(initialState, { type: 'text', delta: 'answer from desktop' }), { type: 'done', terminationReason: 'normal' }) });
+    await native.runNow();
+    await publisher.runNow();
+    const cards = vi.mocked(h.channel.updateCardById).mock.calls;
+    expect(JSON.stringify(cards.filter(([id]) => id === 'card-2').at(-1)?.[1])).toContain('answer from desktop');
+    expect(JSON.stringify(cards.filter(([id]) => id === 'card-1').at(-1)?.[1])).toContain('collapsible_panel');
+    expect(JSON.stringify(cards.filter(([id]) => id === 'card-2').at(-1)?.[1])).not.toContain('collapsible_panel');
+    expect(h.channel.createCard).toHaveBeenCalledTimes(2);
+  } finally { await native.stop(); await publisher.stop(); await h.catalog.flush(); await h.sessions.flush(); }
 });
 
 it.each(['card', 'markdown'] as const)('repairs completed Codex message boundaries in the same %s reply without restarting its worker', async mode => {

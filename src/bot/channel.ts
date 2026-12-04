@@ -121,6 +121,7 @@ import { isArchivedGroupAction } from './archived-group-actions';
 import { startNativeTurnSync } from './native-turn-sync';
 import { DurableAgentAdapter } from '../worker/adapter';
 import { startWorkerReplies } from '../worker/replies';
+import { ReplyFolding } from '../card/reply-folding';
 import { messageRequestId } from '../worker/identity';
 import { WorkerInbox } from '../worker/inbox';
 import { isJobActive } from '../worker/protocol';
@@ -254,6 +255,7 @@ export interface StartChannelDeps {
 export async function startChannel(deps: StartChannelDeps): Promise<BridgeChannel> {
   const { cfg, agent, sessions, sessionCatalog, workspaces, controls } = deps;
   const activeRuns = new ActiveRuns();
+  const replyFolding = new ReplyFolding();
   // ChatModeCache stays per-bridge-instance — invalidated on restart along
   // with everything else. Topic-mode chats only need one chat.get() call ever.
   const chatModeCache = new ChatModeCache();
@@ -720,7 +722,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     const replies = await startWorkerReplies({
       canPublish: () => feishuConnected && controls.ownerRefreshState !== 'failed',
       adapter: workerTool, channel, controls: scopedControls, sessions, catalog: sessionCatalog, activeRuns,
-      statePath: join(deps.appPaths.profileDir, workerRepliesName(tool.id)),
+      statePath: join(deps.appPaths.profileDir, workerRepliesName(tool.id)), replyFolding,
       onReady: async jobs => {
         if (disconnecting) return;
         runtime.jobs=jobs;
@@ -764,7 +766,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     await migrateMirrorLedger(join(deps.appPaths.profileDir, `${tool.id}-turn-sync.json`), join(deps.appPaths.profileDir, `${tool.id}-native-turn-sync.json`), tool.id, tool.sourceId, sessionCatalog);
     nativeSyncs.set(tool.id, await startNativeTurnSync({
       channel, controls, catalog: sessionCatalog, toolId: tool.id, displayName: tool.label, sourceId: tool.sourceId,
-      statePath: join(deps.appPaths.profileDir, `${tool.id}-native-turn-sync.json`),
+      statePath: join(deps.appPaths.profileDir, `${tool.id}-native-turn-sync.json`), replyFolding,
       ...(health.capabilities.sessionListAuthoritative ? { available: (id: string) => workerTool.client.sessionAvailable(id) } : {}),
       reader: { read: id => workerTool.client.conversation(id), close: async () => {},
         ...(health.capabilities.nativeTurnStop ? { stopTurn: async (id: string, turnId: string) => {

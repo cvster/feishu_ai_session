@@ -1,4 +1,4 @@
-import { mkdtemp, open, rm, stat } from 'node:fs/promises';
+import { mkdtemp, open, readFile, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -23,17 +23,17 @@ async function fixture(stoppable = false) {
   const bindings = new ToolBindingStore(join(dir, 'bindings.json')); await bindings.load();
   const catalog = new SessionCatalog(join(dir, 'catalog.json')); await catalog.load();
   cleanup.push(async () => { await bindings.flush(); await catalog.flush(); });
-  const add = (scope: string, auxiliary = false) => {
-    bindings.set(scope, { toolId: 'zcode', sourceId: 'local-zcode', nativeId: 'sess_native',
-      ...(auxiliary ? { linkedSource: { toolId: 'zcode' as const, sourceId: 'local-zcode', nativeId: 'sess_native' } } : {}) });
-    catalog.upsertActive({ scopeId: scope, agentId: 'zcode', cwdRealpath: dir, policyFingerprint: scope, sessionId: 'sess_native', sourceId: 'local-zcode', botAppId: 'cli_test', now: 1000 });
+  const add = (scope: string, auxiliary = false, nativeId = 'sess_native') => {
+    bindings.set(scope, { toolId: 'zcode', sourceId: 'local-zcode', nativeId,
+      ...(auxiliary ? { linkedSource: { toolId: 'zcode' as const, sourceId: 'local-zcode', nativeId } } : {}) });
+    catalog.upsertActive({ scopeId: scope, agentId: 'zcode', cwdRealpath: dir, policyFingerprint: scope, sessionId: nativeId, sourceId: 'local-zcode', botAppId: 'cli_test', now: 1000 });
   };
   add('oc_personal');
   const profile = createDefaultProfileConfig({ agentKind: 'codex', codex: { binaryPath: 'codex', inheritCodexHome: true }, accounts: { app: { id: 'cli_test', secret: 'test', tenant: 'feishu' } } });
   const controls = { profileConfig: profile, toolBindings: bindings, cfg: { preferences: { messageReply: 'card' } } } as unknown as Controls;
   const snapshot = { session: { sessionId: 'sess_native', sessionKind: 'interactive', title: 'AA-pc飞书桥接开放（ZCode）', workspace: { workspacePath: dir } }, messages: messages('old', 500, 'desktop', true) };
   const stopNative = vi.fn(async () => true);
-  const reader = { ...(stoppable ? { stopTurn: stopNative } : {}), read: vi.fn(async () => projectZcodeConversation(structuredClone(snapshot))), close: vi.fn(async () => {}) };
+  const reader = { ...(stoppable ? { stopTurn: stopNative } : {}), read: vi.fn(async (_id: string) => projectZcodeConversation(structuredClone(snapshot))), close: vi.fn(async () => {}) };
   const create = vi.fn(async (..._args: any[]) => ({ code: 0, data: { message_id: `om_${create.mock.calls.length}` } }));
   const channel = { createCard: vi.fn(async () => ({ cardId: 'card_one' })), updateCardById: vi.fn(async () => {}), rawClient: { im: { v1: { message: { create } } } } } as unknown as LarkChannel;
   const statePath = join(dir, 'sync.json');
@@ -45,6 +45,120 @@ async function fixture(stoppable = false) {
   };
   return { add, bindings, catalog, controls, snapshot, reader, stopNative, create, channel, statePath, start, advance: (at: number) => { clock = at; } };
 }
+
+it('folds the previous desktop reply after the newest mirrored reply finishes', async () => {
+  const h = await fixture();
+  h.controls.botOwnerId = 'ou_owner';
+  let count = 0;
+  vi.mocked(h.channel.createCard).mockImplementation(async () => ({ cardId: 'card-' + ++count }));
+  const sync = await h.start();
+  h.snapshot.messages.push(...messages('first', 1200, 'desktop', true));
+  h.advance(2000); await sync.runNow();
+  // A native turn can arrive late with an older start time.
+  h.snapshot.messages.push(...messages('second', 1100));
+  h.advance(3000);
+  await sync.runNow();
+  const updates = vi.mocked(h.channel.updateCardById);
+  const card = (id: string) => JSON.stringify(updates.mock.calls.filter(([cardId]) => cardId === id).at(-1)?.[1]);
+  expect(card('card-1')).not.toContain('collapsible_panel');
+  let deliveryBeforeMention: unknown;
+  const originalCreate = h.create.getMockImplementation()!;
+  h.create.mockImplementation(async (...args) => {
+    if (args[0].data.content.includes('"tag":"at"')) {
+      const ledger = JSON.parse(await readFile(h.statePath, 'utf8'));
+      deliveryBeforeMention = ledger.bindings['["oc_personal","local-zcode","sess_native"]'].turns.second;
+    }
+    return originalCreate(...args);
+  });
+  h.snapshot.messages.at(-1)!.info.finish = 'stop';
+  await sync.runNow(); await sync.runNow();
+  expect(deliveryBeforeMention).toMatchObject({ terminalCard: true, foldPredecessor: 'om_2' });
+  expect(card('card-1')).toContain('collapsible_panel');
+  expect(card('card-2')).not.toContain('collapsible_panel');
+  await sync.stop();
+  const restarted = await h.start();
+  expect(await restarted.refreshMessage('oc_personal', 'om_2')).toBe(true);
+  expect(card('card-1')).toContain('collapsible_panel');
+  expect(h.channel.createCard).toHaveBeenCalledTimes(2);
+});
+
+it('waits for successful delivery of a newer reply in the same group before folding', async () => {
+  const h = await fixture();
+  h.add('oc_other', false, 'sess_other');
+  h.reader.read.mockImplementation(async id => {
+    const snapshot = structuredClone(h.snapshot);
+    snapshot.session.sessionId = id;
+    for (const row of snapshot.messages) row.info.sessionId = id;
+    return projectZcodeConversation(snapshot);
+  });
+  let count = 0;
+  vi.mocked(h.channel.createCard).mockImplementation(async () => ({ cardId: 'card-' + ++count }));
+  const updates = vi.mocked(h.channel.updateCardById);
+  const card = (id: string) => JSON.stringify(updates.mock.calls.filter(([cardId]) => cardId === id).at(-1)?.[1]);
+  const sync = await h.start();
+  h.snapshot.messages.push(...messages('first', 1100, 'desktop', true), ...messages('second', 1200));
+  await sync.runNow();
+  expect(card('card-1')).not.toContain('collapsible_panel');
+  expect(card('card-3')).not.toContain('collapsible_panel');
+
+  updates.mockImplementation(async id => { if (id === 'card-4') throw new Error('update failed'); });
+  h.snapshot.messages.at(-1)!.info.finish = 'stop';
+  await sync.runNow(); await sync.runNow();
+  expect(card('card-1')).toContain('collapsible_panel');
+  expect(card('card-3')).not.toContain('collapsible_panel');
+
+  updates.mockImplementation(async () => {});
+  await sync.runNow(); await sync.runNow();
+  expect(card('card-3')).toContain('collapsible_panel');
+  expect(card('card-4')).not.toContain('collapsible_panel');
+  expect(h.channel.createCard).toHaveBeenCalledTimes(4);
+});
+
+it('delivers new desktop replies while an older card fold waits to retry', async () => {
+  const h = await fixture();
+  let count = 0;
+  vi.mocked(h.channel.createCard).mockImplementation(async () => ({ cardId: 'card-' + ++count }));
+  const sync = await h.start();
+  h.snapshot.messages.push(...messages('first', 1100, 'desktop', true), ...messages('second', 1200, 'desktop', true));
+  await sync.runNow();
+
+  const updates = vi.mocked(h.channel.updateCardById);
+  updates.mockImplementation(async id => { if (id === 'card-1') throw new Error('fold failed'); });
+  h.snapshot.messages.push(...messages('third', 1300, 'desktop', true));
+  await sync.runNow();
+  expect(h.channel.createCard).toHaveBeenCalledTimes(3);
+
+  updates.mockImplementation(async () => {});
+  await sync.stop();
+  await h.start();
+  const folded = updates.mock.calls.filter(([id]) => id === 'card-1').at(-1)?.[1];
+  expect(JSON.stringify(folded)).toContain('collapsible_panel');
+  expect(h.channel.createCard).toHaveBeenCalledTimes(3);
+});
+
+it('folds the existing parts of a long desktop reply without sending another continuation', async () => {
+  const h = await fixture();
+  let count = 0;
+  vi.mocked(h.channel.createCard).mockImplementation(async () => ({ cardId: 'card-' + ++count }));
+  const sync = await h.start();
+  const first = messages('long-first', 1100, 'desktop', true);
+  first[1].parts[0].text = '长回复内容😀\n'.repeat(3500);
+  h.snapshot.messages.push(...first);
+  await sync.runNow();
+  const existingCards = count;
+  expect(existingCards).toBeGreaterThan(1);
+  const sends = h.create.mock.calls.length;
+
+  h.snapshot.messages.push(...messages('second', 1200, 'desktop', true));
+  await sync.runNow(); await sync.runNow();
+  expect(count).toBe(existingCards + 1);
+  expect(h.create).toHaveBeenCalledTimes(sends + 2);
+  const updates = vi.mocked(h.channel.updateCardById).mock.calls;
+  for (let index = 1; index <= existingCards; index++) {
+    const folded = updates.filter(([id]) => id === `card-${index}`).at(-1)?.[1];
+    expect(JSON.stringify(folded)).toContain('collapsible_panel');
+  }
+});
 
 it.each([
   ['older history', (index: number) => 500 + index],
@@ -158,6 +272,7 @@ it('does not repeat worker-origin or unknown-origin inputs/answers even with ide
 });
 it('attaches an already running native tail during creation replay and delivers its completion once across restart', async () => {
   const h = await fixture(); h.controls.botOwnerId = 'ou_owner';
+  vi.mocked(h.channel.createCard).mockResolvedValueOnce({ cardId: 'card-replay' }).mockResolvedValueOnce({ cardId: 'card-live' });
   h.catalog.upsertActive({ ...h.catalog.entries()[0]!, preserveBinding: true, recentTurnReplayCount: 3 });
   h.snapshot.messages.push(...messages('live-before-group', 900));
   const first = await h.start();
@@ -167,7 +282,9 @@ it('attaches an already running native tail during creation replay and delivers 
   h.snapshot.messages.at(-1).parts[0].text = 'live task completed';
   h.snapshot.messages.at(-1).info.finish = 'stop';
   const second = await h.start(); await second.runNow();
-  expect(JSON.stringify(vi.mocked(h.channel.updateCardById).mock.calls.at(-1))).toContain('live task completed');
+  const updates = vi.mocked(h.channel.updateCardById).mock.calls;
+  expect(JSON.stringify(updates.filter(([cardId]) => cardId === 'card-live').at(-1)?.[1])).toContain('live task completed');
+  expect(JSON.stringify(updates.filter(([cardId]) => cardId === 'card-replay').at(-1)?.[1])).toContain('collapsible_panel');
   expect(h.create.mock.calls.filter(([r]) => r.data.content.includes('"tag":"at"'))).toHaveLength(1);
   expect(h.create.mock.calls.filter(([r]) => r.data.msg_type === 'interactive')).toHaveLength(2);
   expect(h.catalog.entries()[0]!.recentTurnReplayCount).toBeUndefined();

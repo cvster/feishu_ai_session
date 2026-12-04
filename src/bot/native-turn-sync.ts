@@ -13,6 +13,7 @@ import { writeFileAtomic } from '../platform/atomic-write';
 import { log } from '../core/logger';
 import { PollHealth } from '../core/poll-health';
 import { publishCards, type CardPart } from '../card/multipart';
+import { ReplyFolding, replyFoldKey } from '../card/reply-folding';
 import { FeishuCardUpdateError } from '../card/transport';
 import { notifyCompletion, type CompletionDelivery } from './completion-notification';
 import type { SessionNameSync } from './thread-name';
@@ -28,6 +29,11 @@ interface Delivery extends CompletionDelivery {
   inputSendingAt?: number;
   cardId?: string;
   cardExpired?: boolean;
+  terminalCard?: boolean;
+  replyFolded?: boolean;
+  foldPending?: boolean;
+  foldPredecessor?: string;
+  foldTrigger?: boolean;
   messageId?: string;
   sendingAt?: number;
   sendingSince?: number;
@@ -52,6 +58,7 @@ export interface NativeTurnSyncDeps {
   intervalMs?: number;
   now?(): number;
   nameSync?: Pick<SessionNameSync, 'observe'>;
+  replyFolding?: ReplyFolding;
 }
 const keyFor = (scope: string, sourceId: string, id: string) => JSON.stringify([scope, sourceId, id]);
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -63,6 +70,7 @@ const MAX_RETAINED_TURNS = 300;
 export async function startNativeTurnSync(deps: NativeTurnSyncDeps) {
   const { toolId, displayName } = deps;
   const phase = `${toolId}-turn-sync`;
+  const replyFolding = deps.replyFolding ?? new ReplyFolding();
   let state: State = { version: 1, bindings: {} }, saved = '';
   try {
     saved = await readFile(deps.statePath, 'utf8');
@@ -79,6 +87,7 @@ export async function startNativeTurnSync(deps: NativeTurnSyncDeps) {
   };
   let stopped = false, running: Promise<void> | undefined;
   const health = new PollHealth(phase, 'sync-unavailable', {}, deps.intervalMs ?? 2000, 60_000, now);
+  const foldHealth = new PollHealth(phase, 'card-fold-failed');
   const active = (scope: string, id: string): boolean => {
     const binding = deps.controls.toolBindings?.get(scope);
     if (!/^oc_[A-Za-z0-9]+$/.test(scope) || !binding || binding.toolId !== toolId || binding.sourceId !== deps.sourceId || binding.nativeId !== id ||
@@ -106,9 +115,21 @@ export async function startNativeTurnSync(deps: NativeTurnSyncDeps) {
     if (response.code || !response.data?.message_id) throw new Error(`${displayName} 同步消息发送未确认：${response.code ?? 'missing-message-id'}`);
     return response.data.message_id;
   }
-  async function publish(scope: string, id: string, turn: NativeConversationTurn, delivery: Delivery, force = false): Promise<boolean> {
-    if (!active(scope, id) || stopped || delivery.skipped || delivery.cardExpired ||
+  function observeTerminalCard(foldingKey: string, delivery: Delivery, completedNow = false): void {
+    if (!delivery.terminalCard || !delivery.cardId || !delivery.messageId) return;
+    const predecessor = replyFolding.observe(foldingKey, {
+      messageId: delivery.messageId, createdAt: delivery.createdAtMs, sentAt: delivery.sendingSince ?? delivery.sendingAt,
+      triggersFold: delivery.foldTrigger, folded: delivery.replyFolded || delivery.cardExpired, predecessor: delivery.foldPredecessor,
+    }, completedNow);
+    if (completedNow) delivery.foldPredecessor = predecessor;
+  }
+  async function publish(scope: string, id: string, turn: NativeConversationTurn, delivery: Delivery, foldingKey: string, force = false): Promise<boolean> {
+    if (!active(scope, id) || stopped || delivery.skipped ||
         (turn.bridge && !delivery.legacyBridge && !delivery.replay)) return false;
+    if (delivery.cardExpired) {
+      observeTerminalCard(foldingKey, delivery);
+      return false;
+    }
     const input = turn.bridge ? '' : turn.input.trim();
     if (input && !delivery.inputMessageId) {
       const markdown = `💻 **来自 ${displayName} 界面**\n\n${input.slice(0, 8000)}${input.length > 8000 ? '…' : ''}`;
@@ -124,26 +145,57 @@ export async function startNativeTurnSync(deps: NativeTurnSyncDeps) {
     const queuedMessages = deps.controls.messageQueue?.forReply?.(scope, `native:${toolId}:${scope}:${turn.id}`) ?? [];
     const hash = digest(JSON.stringify(queuedMessages.length ? [content, queuedMessages] : content));
     const first = !delivery.hash;
+    const terminal = view.terminal !== 'running';
+    const cardMessageId = delivery.cardId ? delivery.messageId : undefined;
+    // A matching legacy hash or a completion attempt proves the card was published.
+    // Restore it as a predecessor without treating it as a new completion.
+    if (cardMessageId && (delivery.hash === hash || terminal && delivery.completionSendingSince !== undefined)) {
+      delivery.terminalCard ??= terminal;
+    }
+    if (terminal) observeTerminalCard(foldingKey, delivery);
+    const collapseReply = terminal && !!cardMessageId &&
+      (delivery.replyFolded === true || delivery.foldPending === true || replyFolding.shouldFold(foldingKey, cardMessageId));
+    const foldPending = collapseReply && !delivery.replyFolded;
     // Existing completed ledgers/replayed history must not produce a burst of
     // mentions when a render preference or bridge version changes.
-    delivery.completionEligible ??= !delivery.replay && (first || view.terminal === 'running');
+    delivery.completionEligible ??= !delivery.replay && (first || !terminal);
     const completion = () => notifyCompletion({ channel: deps.channel, target: { chatId: scope },
       ownerId: deps.controls.botOwnerId, key: `${toolId}-native:${deps.sourceId}:${scope}:${id}:${turn.id}`,
       delivery, save, active: () => active(scope, id) && !stopped, now: now() });
-    if (view.terminal !== 'running' && delivery.completionSendingSince !== undefined) await completion();
-    if (!force && delivery.hash === hash && (view.terminal !== 'running' || now() - (delivery.pushedAt ?? 0) < 15_000)) return false;
+    if (terminal && delivery.completionSendingSince !== undefined) await completion();
+    if (!force && !foldPending && delivery.hash === hash && (terminal || now() - (delivery.pushedAt ?? 0) < 15_000)) return false;
     if (delivery.hash !== hash) delivery.lastActivityAt = now();
     view = { ...view, runtime: { startedAtMs: turn.createdAtMs, lastActivityAtMs: delivery.lastActivityAt ?? turn.createdAtMs,
-      checkedAtMs: now(), processRunning: view.terminal === 'running' } };
+      checkedAtMs: now(), processRunning: !terminal } };
     const mode = getMessageReplyMode(deps.controls.cfg);
-    if (mode === 'text' && view.terminal === 'running') return false;
+    if (mode === 'text' && !terminal) return false;
     if (mode === 'card' || delivery.cardId) {
-      const card = renderCard(view, { ...deps.controls.runControlIcons, queuedMessages, supportsFork: true, nativeMirror: true, showStopButton: !!deps.reader.stopTurn });
+      const card = renderCard(view, { ...deps.controls.runControlIcons, queuedMessages, supportsFork: true, nativeMirror: true,
+        showStopButton: !!deps.reader.stopTurn, collapseReply });
       (card as { config: { streaming_mode: boolean } }).config.streaming_mode = false;
       delivery.sendingSince ??= delivery.sendingAt; // Preserve the legacy ambiguous-send window.
-      await publishCards({ channel: deps.channel, target: { chatId: scope }, card, delivery,
-        key: `${toolId}-native:${deps.sourceId}:${scope}:${id}:${turn.id}:answer`, save,
-        active: () => active(scope, id) && !stopped, now: now(), force, tailCount: queuedMessages.length ? queuedMessages.length + 2 : undefined });
+      // Keep first delivery eligible across partial multipart sends and restarts.
+      if (!delivery.messageId) delivery.terminalCard ??= false;
+      if (foldPending) delivery.foldPending = true;
+      try {
+        await publishCards({ channel: deps.channel, target: { chatId: scope }, card, delivery,
+          key: `${toolId}-native:${deps.sourceId}:${scope}:${id}:${turn.id}:answer`, save,
+          active: () => active(scope, id) && !stopped, now: now(), force, foldedReply: collapseReply,
+          tailCount: queuedMessages.length ? queuedMessages.length + 2 : undefined });
+      } catch (error) {
+        if (!foldPending || delivery.hash !== hash || error instanceof FeishuCardUpdateError && error.code === 200750) throw error;
+        foldHealth.warn(error);
+        return false;
+      }
+      const completedNow = terminal && delivery.foldTrigger === undefined && !turn.bridge && !delivery.replay &&
+        delivery.terminalCard === false;
+      if (terminal) {
+        delivery.foldTrigger ??= completedNow;
+        delivery.replyFolded = collapseReply;
+        delete delivery.foldPending;
+      }
+      delivery.terminalCard = terminal;
+      observeTerminalCard(foldingKey, delivery, completedNow);
     } else {
       const content = JSON.stringify({ zh_cn: { title: '', content: [[{ tag: 'md', text: renderText(view) || '正在执行…' }]] } });
       if (!delivery.messageId) delivery.messageId = await send(scope, id, turn, delivery, false, 'post', content);
@@ -152,9 +204,9 @@ export async function startNativeTurnSync(deps: NativeTurnSyncDeps) {
         if (result.code) throw new Error(`${displayName} 同步消息更新失败`);
       }
     }
-    if (view.terminal !== 'running' && delivery.completionEligible) await completion();
+    if (terminal && delivery.completionEligible) await completion();
     delivery.hash = hash; delivery.pushedAt = now(); await save();
-    if (first || view.terminal !== 'running') log.info(phase, 'native-turn-mirrored', {
+    if (first || terminal) log.info(phase, 'native-turn-mirrored', {
       scope, sessionId: id, turnId: turn.id, messageId: delivery.messageId, terminal: view.terminal,
     });
     return true;
@@ -196,6 +248,7 @@ export async function startNativeTurnSync(deps: NativeTurnSyncDeps) {
           const entry = deps.catalog.entries().find(row => row.scopeId === scope && row.agentId === toolId && row.status === 'active' && (row.sessionId ?? row.threadId) === id);
           if (!entry || resolve(entry.cwdRealpath) !== resolve(snapshot.cwd)) continue;
           const key = keyFor(scope, deps.sourceId, id);
+          const foldingKey = replyFoldKey(scope, toolId, deps.sourceId, id);
           const previous = state.bindings[key], boundAtMs = entry.boundAt ?? entry.updatedAt;
           const initial = !previous || previous.boundAtMs !== boundAtMs;
           // Group creation and the first worker read are separate operations.
@@ -243,11 +296,13 @@ export async function startNativeTurnSync(deps: NativeTurnSyncDeps) {
             if (!delivery) continue;
             if (refresh && (refresh.scope !== scope || delivery.messageId !== refresh.messageId && !delivery.parts?.some(part => part.messageId === refresh.messageId))) continue;
             try {
-              if (await publish(scope, id, turn, delivery, !!refresh)) refreshed ||= !!refresh;
+              if (await publish(scope, id, turn, delivery, foldingKey, !!refresh)) refreshed ||= !!refresh;
             } catch (error) {
               if (!(error instanceof FeishuCardUpdateError) || error.code !== 200750) throw error;
               // The original card was already sent and can no longer be edited.
               delivery.cardExpired = true;
+              delete delivery.foldPending;
+              observeTerminalCard(foldingKey, delivery);
               await save();
               log.info(phase, 'card-expired', { scope, sessionId: id, turnId: turn.id, messageId: delivery.messageId });
             }

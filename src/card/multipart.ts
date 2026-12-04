@@ -93,6 +93,24 @@ export function splitCard(input: object, tailCount = 0): object[] {
   return cards;
 }
 
+function splitFoldedReply(input: object, tailCount?: number): object[] {
+  if (cardBytes(input) <= CARD_BUDGET_BYTES) return [input];
+  const card = input as Card;
+  const panel = card.body.elements.find(element => element.tag === 'collapsible_panel');
+  if (!panel?.elements) return splitCard(input, tailCount);
+  const preview = card.body.elements.filter(element => element !== panel);
+  const expanded = { ...card, body: { ...card.body, elements: panel.elements } };
+  // Keep the same message boundaries as the expanded reply. The small panel
+  // wrapper can use part of the existing 4 KB reserve on legacy cards.
+  return (splitCard(expanded, tailCount) as Card[]).map((part, index) => {
+    const details = { ...panel, elements: part.body.elements };
+    const wrapped = { ...part, body: { ...part.body, elements: [details] } };
+    if (index !== 0 || !preview.length) return wrapped;
+    const withPreview = { ...wrapped, body: { ...wrapped.body, elements: [...preview, details] } };
+    return cardBytes(withPreview) <= CARD_BUDGET_BYTES + 1000 ? withPreview : wrapped;
+  });
+}
+
 export interface CardPart {
   cardId?: string;
   messageId?: string;
@@ -133,11 +151,12 @@ export async function publishCards(input: {
   cards?: object[];
   tailCount?: number;
   force?: boolean;
+  foldedReply?: boolean;
 }): Promise<void> {
   const { channel, target, delivery, save } = input;
   const check = () => { if (!input.active()) throw new Error('会话已归档或已重新绑定'); };
   check();
-  const cards = input.cards ?? splitCard(input.card, input.tailCount);
+  const cards = input.cards ?? (input.foldedReply ? splitFoldedReply(input.card, input.tailCount) : splitCard(input.card, input.tailCount));
   delivery.parts ??= delivery.cardId ? [{ cardId: delivery.cardId, messageId: delivery.messageId, sequence: delivery.sequence, sendingSince: delivery.sendingSince }] : [];
   const now = input.now ?? Date.now();
   for (let index = 0; index < Math.max(cards.length, delivery.parts.length); index++) {

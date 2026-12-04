@@ -43,6 +43,35 @@ it('keeps fenced code readable across cards and splits nested auxiliary details 
   expect(json.match(/"cmd":"stop"/g)).toHaveLength(1);
   expect(json.match(/"cmd":"refresh"/g)).toHaveLength(1);
 });
+it('folds a completed multipart reply in place without allocating another Feishu message', async () => {
+  const full = '详细说明与操作记录'.repeat(1000) + '\n\n全部完成。';
+  const state = reduce(reduce(initialState, { type: 'text', delta: full }), { type: 'done', terminationReason: 'normal' });
+  const send = vi.fn(async () => ({ code: 0, data: { message_id: `message-${send.mock.calls.length}` } }));
+  const createCard = vi.fn(async () => ({ cardId: `card-${createCard.mock.calls.length}` }));
+  const updateCardById = vi.fn<LarkChannel['updateCardById']>(async () => {});
+  const channel = { createCard, updateCardById, rawClient: { im: { v1: { message: { reply: send } } } } } as unknown as LarkChannel;
+  const delivery: MultipartDelivery = { sequence: 0 };
+  const options = { channel, delivery, target: { chatId: 'oc_group', replyTo: 'om_origin' }, save: async () => {}, key: 'turn', active: () => true };
+  await publishCards({ ...options, card: renderCard(state) });
+  const parts = send.mock.calls.length;
+  expect(parts).toBeGreaterThan(1);
+  updateCardById.mockClear();
+  await publishCards({ ...options, card: renderCard(state, { collapseReply: true }), foldedReply: true });
+  expect(send).toHaveBeenCalledTimes(parts);
+  expect(createCard).toHaveBeenCalledTimes(parts);
+  const updates = updateCardById.mock.calls.map(([, card]) => card);
+  expect(updates).toHaveLength(parts);
+  for (const part of updates) {
+    expect(cardBytes(part)).toBeLessThanOrEqual(27_000);
+    expect(JSON.stringify(part)).toContain('"expanded":false');
+  }
+  const text = updates.flatMap(part => {
+    const elements = (part as { body: { elements: Array<{ tag: string; elements?: Array<{ tag: string; text_size?: string; content?: string }> }> } }).body.elements;
+    return elements.find(element => element.tag === 'collapsible_panel')!.elements!
+      .filter(element => element.tag === 'markdown' && !element.text_size).map(element => element.content);
+  }).join('');
+  expect(text).toBe(full);
+});
 it('recovers a lost continuation acknowledgement with the same uuid and card, updates growing output, and clears stale parts', async () => {
   const reply = vi.fn(async () => ({ code: 0, data: { message_id: `om_${reply.mock.calls.length}` } }));
   const createCard = vi.fn(async () => ({ cardId: `card_${createCard.mock.calls.length}` }));

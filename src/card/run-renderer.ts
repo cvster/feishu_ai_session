@@ -8,6 +8,7 @@ import { runProgress } from './run-progress';
 
 export interface RunCardRenderOptions extends RunControlIcons {
   queuedMessages?: QueuedMessage[];
+  collapseReply?: boolean;
   /** A newer reply is already visible in the same shared group. */
   auxiliaryPreviousReply?: boolean;
   signCallback?: (action: string) => string;
@@ -20,8 +21,9 @@ export interface RunCardRenderOptions extends RunControlIcons {
 export function renderCard(state: RunState, options: RunCardRenderOptions = {}): object {
   // Reasoning and tool details are never included in the serialized card.
   const textBlocks = state.blocks.filter(block => block.kind === 'text');
-  const elements: object[] = options.auxiliary ? auxiliaryContent(textBlocks, options.auxiliaryPreviousReply === true) :
-    textBlocks.filter(block => block.content.trim()).map(block => markdown(block.content));
+  const collapseReply = options.collapseReply && state.terminal !== 'running';
+  const elements = replyContent(textBlocks, !!collapseReply, !!options.auxiliary && options.auxiliaryPreviousReply === true);
+  const contentEnd = elements.length;
   const progress = runProgress(state);
   elements.push(...progress.map(noteMd));
 
@@ -42,10 +44,10 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
   else if (state.terminal === 'running' && state.footer && !(state.footer === 'thinking' || state.footer === 'tool_running' && state.blocks.some(block => block.kind === 'tool'))) elements.push(footerStatus(state.footer));
   elements.push(controlButtonRow(options.auxiliary && state.terminal !== 'running' ? { ...options, showStopButton: false } : options, state.terminal === 'done'));
   if (!options.auxiliary) elements.push(...queueFooter(options.queuedMessages ?? []));
-  if (options.auxiliary && state.terminal !== 'running') {
+  if (state.terminal !== 'running' && (collapseReply || options.auxiliary)) {
     const details = elements.find(element => (element as { tag?: string }).tag === 'collapsible_panel') as
       { elements: object[] } | undefined;
-    if (details) details.elements.push(...elements.splice(footerStart));
+    if (details) details.elements.push(...elements.splice(collapseReply ? contentEnd : footerStart));
   }
 
   return {
@@ -58,14 +60,14 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
   };
 }
 
-/** The latest reply is always complete; only older replies over 1000 characters fold. */
-function auxiliaryContent(blocks: Array<{ kind: 'text'; content: string }>, previousReply: boolean): object[] {
+function replyContent(blocks: Array<{ kind: 'text'; content: string }>, collapseReply: boolean, legacySharedFold: boolean): object[] {
   const visible = blocks.filter(block => block.content.trim());
-  const content = visible.map(block => block.content.trim()).join('\n\n');
-  if (!previousReply || Array.from(content).length <= 1000) return visible.map(block => markdown(block.content));
-  const answer = visible.at(-1)!.content.trim();
+  const fold = collapseReply || (legacySharedFold &&
+    Array.from(visible.map(block => block.content.trim()).join('\n\n')).length > 1000);
+  if (!fold) return visible.map(block => markdown(block.content));
+  const answer = visible.at(-1)?.content.trim();
   return [
-    { tag: 'div', text: { tag: 'plain_text', content: auxiliaryPreview(answer), lines: 5 } },
+    ...(answer ? [{ tag: 'div', text: { tag: 'plain_text', content: auxiliaryPreview(answer), lines: 5 } }] : []),
     auxiliaryDetails(visible.map(block => markdown(block.content))),
   ];
 }
