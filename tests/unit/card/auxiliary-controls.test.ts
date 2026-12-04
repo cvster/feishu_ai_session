@@ -71,6 +71,16 @@ it('does not add an empty details panel to a concise answer or a thinking-only u
   expect(body(reduce(initialState, { type: 'text', delta: '已完成。' })).some(e => e.tag === 'collapsible_panel')).toBe(false);
   expect(body(reduce(initialState, { type: 'thinking', delta: 'internal reasoning' })).some(e => e.tag === 'collapsible_panel')).toBe(false);
 });
+it.each([1, 1000, 1001])('keeps previous replies inline through 1000 Unicode characters (%i)', length => {
+  const content = '😀'.repeat(length);
+  const text = reduce(initialState, { type: 'text', delta: content });
+  const state = reduce(text, { type: 'done', terminationReason: 'normal' });
+  for (const auxiliary of [false, true]) {
+    const card = renderCard(state, { auxiliary, collapseReply: true }) as { body: { elements: Element[] } };
+    expect(card.body.elements.some(element => element.tag === 'collapsible_panel')).toBe(length > 1000);
+    if (length <= 1000) expect(card.body.elements[0]).toMatchObject({ tag: 'markdown', content });
+  }
+});
 it.each(['done', 'error', 'interrupted', 'idle_timeout'] as const)('folds status and controls only for long output after %s', terminal => {
   for (const detailed of [false, true]) {
     let running = startRunRuntime(initialState, 1_000);

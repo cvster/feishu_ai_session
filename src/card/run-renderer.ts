@@ -62,8 +62,8 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
 
 function replyContent(blocks: Array<{ kind: 'text'; content: string }>, collapseReply: boolean, legacySharedFold: boolean): object[] {
   const visible = blocks.filter(block => block.content.trim());
-  const fold = collapseReply || (legacySharedFold &&
-    Array.from(visible.map(block => block.content.trim()).join('\n\n')).length > 1000);
+  const fold = (collapseReply || legacySharedFold) &&
+    Array.from(visible.map(block => block.content.trim()).join('\n\n')).length > 1000;
   if (!fold) return visible.map(block => markdown(block.content));
   const answer = visible.at(-1)?.content.trim();
   return [

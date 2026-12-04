@@ -373,13 +373,17 @@ it('does not mention the owner when a private auxiliary conversation finishes', 
 });
 
 
-it.each([false, true])('folds the previous card only after a newer reply completes and is delivered (shared=%s)', async shared => {
+it.each([
+  { shared: false, length: 1000 },
+  { shared: false, length: 1001 },
+  { shared: true, length: 1001 },
+])('folds the previous long card only after successful delivery (shared=$shared, length=$length)', async ({ shared, length }) => {
   const h = await repliesFixture('card', shared); h.finish();
   await vi.waitFor(async () => expect((await h.client.snapshot(h.job.id)).job.status).toBe('completed'));
   const first = await h.client.snapshot(h.job.id);
-  const long = '上一条回复。';
+  const previousAnswer = '字'.repeat(length);
   first.events = first.events.filter(row => row.event.type !== 'text');
-  first.events.splice(1, 0, { seq: 999, at: Date.now(), event: { type: 'text', delta: long } });
+  first.events.splice(1, 0, { seq: 999, at: Date.now(), event: { type: 'text', delta: previousAnswer } });
   const next = { ...first.job, id: 'newer-shared-reply', createdAt: first.job.createdAt + 100,
     options: { ...first.job.options, delivery: { ...first.job.options.delivery!, replyTo: 'om_next', messageIds: ['om_next'] } } };
   const running = { ...next, status: 'running' as const };
@@ -410,7 +414,7 @@ it.each([false, true])('folds the previous card only after a newer reply complet
       h.reply.mockRejectedValueOnce(Error('completion mention acknowledgement lost'));
     }
     await publisher.runNow();
-    expect(JSON.stringify(updates.mock.calls.filter(([id]) => id === 'card-1').at(-1)![1])).toContain('collapsible_panel');
+    expect(JSON.stringify(updates.mock.calls.filter(([id]) => id === 'card-1').at(-1)![1]).includes('collapsible_panel')).toBe(length > 1000);
     expect(JSON.stringify(updates.mock.calls.filter(([id]) => id === 'card-2').at(-1)![1])).not.toContain('collapsible_panel');
     await publisher.stop(); publisher = await h.start(); await publisher.runNow();
     expect(h.channel.createCard).toHaveBeenCalledTimes(2);
@@ -418,7 +422,7 @@ it.each([false, true])('folds the previous card only after a newer reply complet
     expect(ledger[first.job.id]).toMatchObject({ replyFolded: true });
     expect(ledger[next.id]).toMatchObject({ replyFolded: false });
     expect(await publisher.refreshMessage(h.options.delivery!.scope, 'message-1')).toBe(true);
-    expect(JSON.stringify(updates.mock.calls.filter(([id]) => id === 'card-1').at(-1)![1])).toContain('collapsible_panel');
+    expect(JSON.stringify(updates.mock.calls.filter(([id]) => id === 'card-1').at(-1)![1]).includes('collapsible_panel')).toBe(length > 1000);
   } finally { await publisher.stop(); await h.catalog.flush(); await h.sessions.flush(); }
 });
 
@@ -456,6 +460,10 @@ it('folds the previous Feishu reply when a newer desktop reply in the same sessi
   Object.assign(h.channel.rawClient.im.v1.message, { create: async () => ({ code: 0, data: { message_id: 'om_native' } }) });
   h.finish();
   await vi.waitFor(async () => expect((await h.client.snapshot(h.job.id)).job.status).toBe('completed'));
+  const snapshot = await h.client.snapshot(h.job.id);
+  snapshot.events = snapshot.events.map(row => row.event.type === 'text'
+    ? { ...row, event: { ...row.event, delta: '详细正文。'.repeat(230) } } : row);
+  vi.spyOn(h.client, 'snapshot').mockResolvedValue(snapshot);
   const publisher = await h.start(folding);
   await publisher.runNow();
   expect(h.catalog.entries()).toContainEqual(expect.objectContaining({ scopeId: 'oc_group', sessionId: 'native', status: 'active' }));

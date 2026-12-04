@@ -13,10 +13,11 @@ import { projectZcodeConversation } from '../../../src/agent/zcode/conversation'
 
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
-function messages(id: string, at: number, origin = 'desktop', finished = false): any[] {
+const longAnswer = '详细回复。'.repeat(201);
+function messages(id: string, at: number, origin = 'desktop', finished = false, answer = 'hello'): any[] {
   return [{ info: { messageId: id, sessionId: 'sess_native', role: 'user', time: { created: at },
     metadata: { inputIntent: { inputOrigin: origin, sourceCommandId: origin === 'bridge' ? 'bridge-worker' : `command-${id}` } } }, parts: [{ type: 'text', text: 'hi222' }] },
-  { info: { messageId: `a-${id}`, sessionId: 'sess_native', role: 'assistant', parentMessageId: id, time: { created: at + 1 }, ...(finished ? { finish: 'stop' } : {}) }, parts: [{ type: 'text', text: 'hello' }] }];
+  { info: { messageId: `a-${id}`, sessionId: 'sess_native', role: 'assistant', parentMessageId: id, time: { created: at + 1 }, ...(finished ? { finish: 'stop' } : {}) }, parts: [{ type: 'text', text: answer }] }];
 }
 async function fixture(stoppable = false) {
   const dir = await mkdtemp(join(tmpdir(), 'zcode-turn-sync-')); cleanup.push(() => rm(dir, { recursive: true, force: true }));
@@ -62,13 +63,13 @@ it('returns its monitor before the initial scan finishes when requested by bridg
   }
 });
 
-it('folds the previous desktop reply after the newest mirrored reply finishes', async () => {
+it.each([false, true])('folds the previous desktop reply only when long after the newest mirrored reply finishes (long=%s)', async long => {
   const h = await fixture();
   h.controls.botOwnerId = 'ou_owner';
   let count = 0;
   vi.mocked(h.channel.createCard).mockImplementation(async () => ({ cardId: 'card-' + ++count }));
   const sync = await h.start();
-  h.snapshot.messages.push(...messages('first', 1200, 'desktop', true));
+  h.snapshot.messages.push(...messages('first', 1200, 'desktop', true, long ? longAnswer : '简短回复。'));
   h.advance(2000); await sync.runNow();
   // A native turn can arrive late with an older start time.
   h.snapshot.messages.push(...messages('second', 1100));
@@ -89,12 +90,12 @@ it('folds the previous desktop reply after the newest mirrored reply finishes', 
   h.snapshot.messages.at(-1)!.info.finish = 'stop';
   await sync.runNow(); await sync.runNow();
   expect(deliveryBeforeMention).toMatchObject({ terminalCard: true, foldPredecessor: 'om_2' });
-  expect(card('card-1')).toContain('collapsible_panel');
+  expect(card('card-1').includes('collapsible_panel')).toBe(long);
   expect(card('card-2')).not.toContain('collapsible_panel');
   await sync.stop();
   const restarted = await h.start();
   expect(await restarted.refreshMessage('oc_personal', 'om_2')).toBe(true);
-  expect(card('card-1')).toContain('collapsible_panel');
+  expect(card('card-1').includes('collapsible_panel')).toBe(long);
   expect(h.channel.createCard).toHaveBeenCalledTimes(2);
 });
 
@@ -112,7 +113,7 @@ it('waits for successful delivery of a newer reply in the same group before fold
   const updates = vi.mocked(h.channel.updateCardById);
   const card = (id: string) => JSON.stringify(updates.mock.calls.filter(([cardId]) => cardId === id).at(-1)?.[1]);
   const sync = await h.start();
-  h.snapshot.messages.push(...messages('first', 1100, 'desktop', true), ...messages('second', 1200));
+  h.snapshot.messages.push(...messages('first', 1100, 'desktop', true, longAnswer), ...messages('second', 1200));
   await sync.runNow();
   expect(card('card-1')).not.toContain('collapsible_panel');
   expect(card('card-3')).not.toContain('collapsible_panel');
@@ -135,7 +136,7 @@ it('delivers new desktop replies while an older card fold waits to retry', async
   let count = 0;
   vi.mocked(h.channel.createCard).mockImplementation(async () => ({ cardId: 'card-' + ++count }));
   const sync = await h.start();
-  h.snapshot.messages.push(...messages('first', 1100, 'desktop', true), ...messages('second', 1200, 'desktop', true));
+  h.snapshot.messages.push(...messages('first', 1100, 'desktop', true, longAnswer), ...messages('second', 1200, 'desktop', true));
   await sync.runNow();
 
   const updates = vi.mocked(h.channel.updateCardById);
@@ -290,6 +291,7 @@ it('attaches an already running native tail during creation replay and delivers 
   const h = await fixture(); h.controls.botOwnerId = 'ou_owner';
   vi.mocked(h.channel.createCard).mockResolvedValueOnce({ cardId: 'card-replay' }).mockResolvedValueOnce({ cardId: 'card-live' });
   h.catalog.upsertActive({ ...h.catalog.entries()[0]!, preserveBinding: true, recentTurnReplayCount: 3 });
+  h.snapshot.messages.at(-1)!.parts[0].text = longAnswer;
   h.snapshot.messages.push(...messages('live-before-group', 900));
   const first = await h.start();
   expect(h.create).toHaveBeenCalledTimes(4); // Historical input/card plus current input/card.
