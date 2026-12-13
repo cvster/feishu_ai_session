@@ -7,18 +7,19 @@ import { ToolBindingStore } from '../../../src/tools/bindings';
 import { ToolRegistry } from '../../../src/tools/types';
 import { PendingQueue } from '../../../src/bot/pending-queue';
 import { createMessageQueue, retireQueueCards } from '../../../src/bot/message-queue';
-import { queuePreview } from '../../../src/card/queue-footer';
+import { queueFooter, queuePreview } from '../../../src/card/queue-footer';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
 import type { Controls } from '../../../src/commands';
-async function setup() {
-  const h = await fixture();
+async function setup(steer?: import('../../../src/agent/types').AgentRun['steer']) {
+  const h = await fixture(steer ? 'pi' : 'claude', undefined, steer);
+  const toolId = steer ? 'pi' : 'claude';
   const inboxPath = join(h.dir, 'inbox.json'), inbox = new WorkerInbox(inboxPath); await inbox.load();
   const bindings = new ToolBindingStore(join(h.dir, 'bindings.json')); await bindings.load();
-  bindings.set('oc_group', { toolId: 'claude', sourceId: h.client.sourceId, nativeId: 'native' });
-  bindings.set('oc_other', { toolId: 'claude', sourceId: h.client.sourceId, nativeId: 'other-native' });
-  const tools = new ToolRegistry(); tools.register({ id: 'claude', sourceId: h.client.sourceId, label: 'Claude', agent: h.adapter, listSessions: async () => [] });
-  const controls = { profileConfig: createDefaultProfileConfig({ agentKind: 'claude', accounts: { app: { id: 'cli_test', secret: 'test', tenant: 'feishu' } } }),
-    ownerRefreshState: 'ok', botOwnerId: 'owner', toolBindings: bindings, toolRegistry: tools, workerRuntimes: new Map([['claude', { inbox }]]) } as unknown as Controls;
+  bindings.set('oc_group', { toolId, sourceId: h.client.sourceId, nativeId: 'native' });
+  bindings.set('oc_other', { toolId, sourceId: h.client.sourceId, nativeId: 'other-native' });
+  const tools = new ToolRegistry(); tools.register({ id: toolId, sourceId: h.client.sourceId, label: toolId, agent: h.adapter, listSessions: async () => [] });
+  const controls = { profileConfig: createDefaultProfileConfig({ agentKind: toolId, accounts: { app: { id: 'cli_test', secret: 'test', tenant: 'feishu' } } }),
+    ownerRefreshState: 'ok', botOwnerId: 'owner', toolBindings: bindings, toolRegistry: tools, workerRuntimes: new Map([[toolId, { inbox }]]) } as unknown as Controls;
   const pending = new PendingQueue(60_000, () => {}); pending.block('oc_group');
   const queue = createMessageQueue(controls, pending);
   const push = async (id: string, scope = 'oc_group') => {
@@ -27,6 +28,35 @@ async function setup() {
   };
   return { ...h, inbox, inboxPath, bindings, controls, pending, queue, push };
 }
+it('adds the card action only to a compatible queued job and restricts it to its sender or owner', async () => {
+  const steer = vi.fn(async () => true);
+  const h = await setup(steer);
+  const submit = (key: string) => h.client.submit({ requestKey: key, enqueue: true, options: {
+    ...h.options, sessionId: 'native', initialSessionId: undefined,
+    delivery: { ...h.options.delivery!, messageIds: [key], operatorOpenId: 'sender' },
+  } });
+  try {
+    const active = await submit('active');
+    const pending = await h.push('waiting');
+    await submit('selected');
+    await vi.waitFor(async () => expect((await h.client.snapshot(active.id)).job.queue?.activeTurnId).toBe('current-turn'));
+    const runtime = h.controls.workerRuntimes!.get('pi')!;
+    runtime.jobs = await h.client.list();
+    expect(JSON.stringify(queueFooter(h.queue.list('oc_group')))).not.toContain('queue.steer');
+    runtime.canSteerQueue = true;
+    const [incoming, selected] = h.queue.list('oc_group');
+    expect(incoming?.messageId).toBe(pending.messageId);
+    expect(incoming?.steerId).toBeUndefined();
+    const token = selected!.steerId!;
+    expect(JSON.stringify(queueFooter([selected!]))).toContain('"cmd":"queue.steer","arg":"' + token + '"');
+    await expect(h.queue.steer!('oc_group', token, 'stranger')).rejects.toThrow('只能立即执行');
+    expect(await h.queue.steer!('oc_other', token, 'owner')).toBe(false);
+    expect(await h.queue.steer!('oc_group', token, 'owner')).toBe(true);
+    expect(h.queue.list('oc_group')).toEqual([incoming]);
+    expect(await h.queue.steer!('oc_group', token, 'owner')).toBe(false);
+    expect(steer).toHaveBeenCalledOnce();
+  } finally { h.finish(); h.pending.cancelAll(); await h.bindings.flush(); }
+});
 it('cancels exactly one waiting message durably, enforces sender/owner access and isolates groups', async () => {
   const h = await setup();
   try {

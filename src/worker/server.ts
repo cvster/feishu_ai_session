@@ -6,7 +6,7 @@ import * as lockfile from 'proper-lockfile';
 import type { AgentAdapter, AgentRun, AgentEvent } from '../agent/types';
 import { log } from '../core/logger';
 import { JobStore, jobIdFor, submissionFingerprint } from './store';
-import { isJobActive, type WorkerJob, type WorkerSubmission, type WorkerSessionService, type WorkerManifest } from './protocol';
+import { canSteerQueuedJob, isJobActive, jobNativeId, type WorkerJob, type WorkerSubmission, type WorkerSessionService, type WorkerManifest } from './protocol';
 import { handleWorkerToolRequest, workerCapabilities, readWorkerBody, WorkerApiError, type WorkerToolApi } from './tool-api';
 import { writeFileAtomic } from '../platform/atomic-write';
 import { resolveRunReasoning } from './reasoning';
@@ -211,6 +211,12 @@ export async function startWorkerServer(options: WorkerServerOptions) {
         await store.append(job.id, event.type === 'done' && timeout ? { ...event, terminationReason: 'timeout' } :
           event.type === 'system' && !reasoning.nativeEffort && (!event.reasoningEffort || event.reasoningEffort === 'default')
             ? { ...event, reasoningEffort: 'unavailable' } : event);
+        if (event.type === 'system' && event.turnId && observedNative && (run.steer || options.sessions?.steerTurn)) {
+          const current = store.get(job.id)!;
+          if (current.queue?.activeTurnId !== event.turnId)
+            await store.put({ ...current, updatedAt: Date.now(),
+              queue: { ...current.queue!, nativeId: observedNative, activeTurnId: event.turnId } });
+        }
         if (event.type === 'done' || event.type === 'error') {
           terminal = true;
           status = event.type === 'error' && event.submissionStatus === 'unknown' ? 'unknown' : event.type === 'done' && event.terminationReason === 'normal' ? 'completed' :
@@ -305,6 +311,40 @@ export async function startWorkerServer(options: WorkerServerOptions) {
     void handle(req, res).catch(error => reply(res, error instanceof WorkerApiError ? error.status : 500,
       { error: error instanceof Error ? error.message : String(error), code: error instanceof WorkerApiError ? error.code : 'internal-error', retryable: error instanceof WorkerApiError && error.retryable }));
   });
+  async function steerQueued(id: string, activeId: string): Promise<WorkerJob> {
+    return exclusive(async () => {
+      const job = store.get(id)!;
+      const unconfirmed = () => new HttpError(409, '追加结果未确认，消息已移出队列，未自动重发');
+      if (job.queue?.steeredInto === activeId) {
+        if (job.status === 'completed') return job;
+        throw unconfirmed();
+      }
+      const active = store.get(activeId), run = runs.get(activeId);
+      if (closing || draining || !active || !run || stopped.has(activeId) || !canSteerQueuedJob(job, active))
+        throw new HttpError(409, '当前任务或排队消息已变化，无法追加');
+      const native = jobNativeId(job)!;
+      const turnId = active.queue!.activeTurnId!;
+      const steer = options.sessions?.steerTurn
+        ? () => options.sessions!.steerTurn!(native, turnId, job.options)
+        : run.steer && (() => run.steer!(job.options));
+      if (!steer) throw new HttpError(409, '当前轮次暂不能接收追加消息，消息仍在队列中');
+      // Claim the job before writing to the provider. The scheduler must never
+      // turn an uncertain steer into a second execution, including after restart.
+      const reserved: WorkerJob = { ...job, status: 'unknown', updatedAt: Date.now(),
+        queue: { ...job.queue!, dispatchedAt: Date.now(), steeredInto: activeId } };
+      await store.put(reserved);
+      let accepted: boolean;
+      try { accepted = await steer(); }
+      catch { throw unconfirmed(); }
+      if (!accepted) {
+        await store.put({ ...job, updatedAt: Date.now() }); scheduler.kick();
+        throw new HttpError(409, '当前轮次已变化或拒绝追加，消息仍在队列中');
+      }
+      const result: WorkerJob = { ...reserved, status: 'completed', updatedAt: Date.now() };
+      await store.put(result);
+      return result;
+    });
+  }
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const supplied = Buffer.from(req.headers.authorization ?? '');
     const expected = Buffer.from(`Bearer ${token}`);
@@ -325,9 +365,17 @@ export async function startWorkerServer(options: WorkerServerOptions) {
       await exclusive(async()=>{draining=true;scheduler.pause();});
       return reply(res,200,{draining:true,active:tasks.size,queued:store.list().filter(j=>j.status==='accepted'&&!j.queue?.dispatchedAt).length});
     }
-    const match = /^\/jobs\/([a-f0-9]{64})(\/(?:stop|recover))?$/.exec(url.pathname);
+    const match = /^\/jobs\/([a-f0-9]{64})(\/(?:stop|recover|steer))?$/.exec(url.pathname);
     if (!match || !store.get(match[1]!)) throw new HttpError(404, 'Task not found');
     const id = match[1]!;
+    if (req.method === 'POST' && match[2] === '/steer') {
+      if (!workerCapabilities(toolApi).jobs.steer)
+        throw new WorkerApiError(501, 'Worker does not support steering', 'unsupported-operation');
+      const body = await readWorkerBody(req, 1024);
+      if (typeof body.activeJobId !== 'string' || !/^[a-f0-9]{64}$/.test(body.activeJobId))
+        throw new HttpError(400, 'Invalid active job ID');
+      return reply(res, 200, await steerQueued(id, body.activeJobId));
+    }
     if(req.method==='POST'&&match[2]==='/recover'){
       const body=await readWorkerBody(req,1024);
       if(body.confirm!==id)throw new HttpError(400,'必须显式确认原任务已停止；不会重新执行原消息');

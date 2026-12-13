@@ -18,7 +18,8 @@ export interface WorkerToolApi {
   assertIdle(nativeId?: string): void;
 }
 export function workerCapabilities(api: Pick<WorkerToolApi, 'agent' | 'sessions'>): WorkerCapabilities {
-  return { apiVersion: 2, jobs: { submit: true, read: true, stop: true, eventCursor: true, persistentQueue: true },
+  return { apiVersion: 2, jobs: { submit: true, read: true, stop: true, eventCursor: true, persistentQueue: true,
+    ...(api.sessions?.steerTurn || api.agent.canSteerRun ? { steer: true } : {}) },
     models: typeof api.agent.listModels === 'function', reasoningMapping: true,
     sessions: { list: !!api.sessions, history: !!api.sessions,
       rename: !!api.sessions?.rename || typeof api.agent.renameSession === 'function',

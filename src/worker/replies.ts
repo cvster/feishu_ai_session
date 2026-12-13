@@ -142,7 +142,7 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
         (!nativeId || nativeId === binding.nativeId) && (!isJobWaiting(job)&&isJobActive(job) || !!(deliveries[job.id]?.nativeRecovery && !deliveries[job.id]!.nativeRecovery!.finished)));
     }
     for (const job of [...jobs].sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))) {
-      if (stopped || !job.options.delivery || isJobWaiting(job)) continue;
+      if (stopped || !job.options.delivery || isJobWaiting(job) || job.queue?.steeredInto) continue;
       if (deps.canPublish?.() === false) continue;
       try { await publish(job); } catch (error) { log.warn('worker-replies', 'publish-failed', { toolId: deps.adapter.id, jobId: job.id, error: error instanceof Error ? error.message : String(error) }); }
       try {

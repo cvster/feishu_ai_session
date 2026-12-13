@@ -64,6 +64,8 @@ export interface AgentRun {
   readonly runId: string;
   readonly events: AsyncIterable<AgentEvent>;
   stop(): Promise<void>;
+  /** Send input to this run only. False is a definite rejection. */
+  steer?(input: AgentRunOptions): Promise<boolean>;
   /** Release this observer on bridge shutdown, without cancelling the task. */
   detach?(): Promise<void>;
   /** Read-only native evidence. Unknown/unsupported states must never cancel work. */
@@ -101,6 +103,7 @@ export interface AgentAdapter {
   readonly displayName: string;
   /** The owning worker maps the unified choice to native model capabilities. */
   readonly mapsReasoningEffort?: boolean;
+  readonly canSteerRun?: boolean;
   readReasoning?(nativeId: string, cwd?: string): Promise<import('../worker/reasoning').ReasoningSelection>;
   isAvailable(): Promise<boolean>;
   checkAvailability?(): Promise<AgentAvailability>;

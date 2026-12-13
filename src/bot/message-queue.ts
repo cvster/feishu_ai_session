@@ -9,14 +9,15 @@ import { messageRequestId } from '../worker/identity';
 import { deliveryUuid, type CardPart } from '../card/multipart';
 import { writeFileAtomic } from '../platform/atomic-write';
 import { log } from '../core/logger';
-import {isJobWaiting} from '../worker/protocol';
+import { canSteerQueuedJob, isJobWaiting, jobNativeId } from '../worker/protocol';
 import {executionBinding} from '../tools/execution-routes';
 import {isWebScope} from '../web/routes';
 
-export interface QueuedMessage { id: string; text: string; senderName: string; createdAtMs: number; messageId?: string; messageIds?:string[]; requestIds?: string[] }
+export interface QueuedMessage { id: string; text: string; senderName: string; createdAtMs: number; messageId?: string; messageIds?:string[]; requestIds?: string[]; steerId?: string }
 export interface MessageQueue {
   list(scope: string): QueuedMessage[];
   remove(scope: string, id: string, actor: string): Promise<boolean>;
+  steer?(scope: string, id: string, actor: string): Promise<boolean>;
   observeReply?(scope: string, id: string, createdAtMs: number, running: boolean): void;
   forReply?(scope: string, id: string): QueuedMessage[];
 }
@@ -37,9 +38,17 @@ export function createMessageQueue(controls: Controls, pending: PendingQueue, ca
   function workerEntries(scope:string){
     const binding=executionBinding(controls,scope),runtime=binding&&controls.workerRuntimes?.get(binding.toolId),tool=binding&&controls.toolRegistry?.find(binding.toolId);
     if(!binding||!runtime||!tool||tool.sourceId!==binding.sourceId||catalog?.isScopeArchived(scope))return [];
-    return (runtime.jobs??[]).filter(job=>isJobWaiting(job)&&job.options.delivery?.scope===scope&&job.options.delivery.sourceId===binding.sourceId&&job.options.delivery.botAppId===controls.profileConfig.accounts.app.id)
-      .map(job=>{const messages=runtime.inbox.receipts(scope).filter(r=>job.options.delivery?.messageIds?.includes(messageRequestId(r.message))).map(r=>r.message);
-        return {job,runtime,tool,messages,id:deliveryUuid(JSON.stringify(['worker-queue',controls.profile,job.id]))};});
+    const jobs = runtime.jobs ?? [];
+    const canSteer = runtime.canSteerQueue && binding.nativeCreated !== false &&
+      (isWebScope(scope) || isPersonalWorkgroup(scope, binding)) && !controls.auxiliary?.isAuxiliary(scope);
+    return jobs.filter(job=>isJobWaiting(job)&&job.options.delivery?.scope===scope&&job.options.delivery.sourceId===binding.sourceId&&job.options.delivery.botAppId===controls.profileConfig.accounts.app.id)
+      .map(job=>{
+        const messages=runtime.inbox.receipts(scope).filter(r=>job.options.delivery?.messageIds?.includes(messageRequestId(r.message))).map(r=>r.message);
+        const id = deliveryUuid(JSON.stringify(['worker-queue',controls.profile,job.id]));
+        const active = canSteer && jobNativeId(job) === binding.nativeId ? jobs.find(candidate => canSteerQueuedJob(job, candidate)) : undefined;
+        const steerId = active ? deliveryUuid(JSON.stringify([id, active.id, binding.nativeId])) : undefined;
+        return {job,runtime,tool,messages,id,active,steerId};
+      });
   }
   return {
     observeReply(scope, id, createdAtMs, running) {
@@ -52,7 +61,18 @@ export function createMessageQueue(controls: Controls, pending: PendingQueue, ca
       return candidates[0]?.[0] === id ? this.list(scope) : [];
     },
     list: scope => [...entries(scope).map(e => ({ id: e.id, messageId: e.message.messageId, text: e.message.content || '[附件消息]', senderName: e.message.senderName ?? '用户', createdAtMs: Number(e.message.createTime) })),
-      ...workerEntries(scope).map(e=>({id:e.id,messageId:e.messages[0]?.messageId,messageIds:e.messages.map(m=>m.messageId),text:e.messages.map(m=>m.content||'[附件消息]').join('\n\n')||'已接收的任务',senderName:[...new Set(e.messages.map(m=>m.senderName??'用户'))].join('、'),createdAtMs:e.job.createdAt}))],
+      ...workerEntries(scope).map(e=>({id:e.id,messageId:e.messages[0]?.messageId,messageIds:e.messages.map(m=>m.messageId),text:e.messages.map(m=>m.content||'[附件消息]').join('\n\n')||'已接收的任务',senderName:[...new Set(e.messages.map(m=>m.senderName??'用户'))].join('、'),createdAtMs:e.job.createdAt,...(e.steerId ? {steerId:e.steerId} : {})}))],
+    async steer(scope, id, actor) {
+      const entry = workerEntries(scope).find(row => row.steerId === id);
+      if (!entry?.active || !(entry.tool.agent instanceof DurableAgentAdapter)) return false;
+      const sentByActor = entry.messages.length > 0 && entry.messages.length === entry.job.options.delivery?.messageIds?.length &&
+        entry.messages.every(message => message.senderId === actor);
+      if (!sentByActor && (controls.ownerRefreshState !== 'ok' || actor !== controls.botOwnerId))
+        throw new Error('只能立即执行自己排队的消息，所有者可操作全部排队消息。');
+      const job = await entry.tool.agent.client.steerQueued(entry.job.id, entry.active.id);
+      entry.runtime.jobs = entry.runtime.jobs?.map(row => row.id === job.id ? job : row);
+      return true;
+    },
     async remove(scope, id, actor) {
       const worker=workerEntries(scope).find(e=>e.id===id);
       if(worker){

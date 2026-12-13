@@ -726,7 +726,9 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       onReady: async jobs => {
         if (disconnecting) return;
         runtime.jobs=jobs;
-        const queuedWorker=(await workerTool.client.health()).capabilities?.jobs.persistentQueue===true;
+        const queueCapabilities = (await workerTool.client.health()).capabilities?.jobs;
+        const queuedWorker = queueCapabilities?.persistentQueue === true;
+        runtime.canSteerQueue = queueCapabilities?.steer === true;
         await runtime.inbox?.reconcile(jobs);
         for(const job of jobs){
           const delivery=job.options.delivery,binding=delivery&&executionBinding(controls,delivery.scope);

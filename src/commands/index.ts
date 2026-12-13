@@ -133,7 +133,7 @@ export interface Controls {
   agentDefaults?: import('../agent/defaults').AgentDefaultStore;
   defaultToolId?: import('../config/profile-schema').AgentKind;
   executorForTool?(id: import('../config/profile-schema').AgentKind): RunExecutor;
-  workerRuntimes?: Map<ToolId, { inbox: import('../worker/inbox').WorkerInbox; replies?: WorkerReplySync; jobs?: import('../worker/protocol').WorkerJob[] }>;
+  workerRuntimes?: Map<ToolId, { inbox: import('../worker/inbox').WorkerInbox; replies?: WorkerReplySync; jobs?: import('../worker/protocol').WorkerJob[]; canSteerQueue?: boolean }>;
   workerReplySync?: WorkerReplySync;
   workerQuestions?: { handleAction(scope: string, messageId: string, token: string, form?: Record<string, unknown>): Promise<void> };
   workerInbox?: import('../worker/inbox').WorkerInbox;
@@ -1648,10 +1648,15 @@ async function handleNativeFork(ctx: CommandContext, name?: string): Promise<boo
 
 async function handleQueue(args: string, ctx: CommandContext): Promise<void> {
   const [action, id] = args.trim().split(/\s+/);
-  if (!ctx.fromCardAction || action !== 'remove' || !id || !ctx.controls.messageQueue) return;
+  const queue = ctx.controls.messageQueue;
+  if (!ctx.fromCardAction || !id || !queue) return;
   try {
-    if (!await ctx.controls.messageQueue.remove(ctx.scope, id, ctx.msg.senderId))
+    if (action === 'steer') {
+      const sent = await queue.steer?.(ctx.scope, id, ctx.msg.senderId);
+      await reply(ctx, sent ? '已将排队消息追加到当前任务。' : '当前任务或排队消息已变化，请刷新后查看。');
+    } else if (action === 'remove' && !await queue.remove(ctx.scope, id, ctx.msg.senderId)) {
       await reply(ctx, '该消息已开始处理或已移除，未停止当前任务。');
+    }
   } catch (error) { await reply(ctx, `⚠️ ${errorText(error)}`); }
 }
 

@@ -186,5 +186,13 @@ export class WorkerClient {
   async stop(id: string): Promise<void> { await this.request(`/jobs/${id}/stop`, {}); }
   async acknowledgeRecovery(id:string):Promise<void>{await this.request(`/jobs/${id}/recover`,{confirm:id});}
   async cancelQueued(id: string): Promise<void> { await this.request(`/jobs/${id}/stop`, {queuedOnly:true}); }
+  async steerQueued(id: string, activeJobId: string): Promise<WorkerJob> {
+    try {
+      return await this.request(`/jobs/${id}/steer`, { activeJobId }, 45_000);
+    } catch (error) {
+      if (error instanceof WorkerRequestError) throw error;
+      throw new Error('无法确认立即执行结果，请刷新队列核对。');
+    }
+  }
   async drain():Promise<{draining:true;active:number;queued:number}>{return this.request('/drain',{});}
 }

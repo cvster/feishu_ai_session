@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { CodexThreadReader, type CodexThreadReaderOptions } from '../session/codex-thread-reader';
+import { CodexRpcError, CodexThreadReader, type CodexThreadReaderOptions } from '../session/codex-thread-reader';
 import { listCodexThreadHistory, normalizeThread } from '../session/codex-history';
 import { nativeSessionOperations } from '../tools/session-operations';
 import { exportWorkerHistory } from './history';
@@ -134,6 +134,15 @@ export function createCodexWorkerSessions(options: CodexThreadReaderOptions, sou
   };
   const provider = nativeSessionOperations({ id: 'codex', sourceId, agent });
   return { nativeNames: true, list, conversation, questions,
+    async steerTurn(id, turnId, input) {
+      try {
+        await reader.steerTurn(id, turnId, input.prompt, `lark-channel-bridge:steer:${input.runId}`, input.images);
+        return true;
+      } catch (error) {
+        if (error instanceof CodexRpcError) return false;
+        throw error;
+      }
+    },
     receiveInput(prompt) { prompts.set(codexInputKey(prompt.request), prompt); },
     waitingForInput(id) { return [...prompts].some(([key, prompt]) => prompt.request.threadId === id && prompt.request.isBlocking && !claimedAnswers.has(key)); },
     history: id => exportWorkerHistory(provider, id), rename: (id, name) => provider.rename(id, name), archive: id => provider.archive(id),

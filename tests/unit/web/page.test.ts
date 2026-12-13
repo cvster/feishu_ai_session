@@ -600,6 +600,21 @@ it('keeps unsent drafts isolated across session switches and browser reloads', a
   restored.choose(0); restored.choose(1); expect(restored.node('input').value).toBe('');
 });
 
+it('only offers immediate execution on the queue item with a worker steering token', async () => {
+  const h = harness(); await h.ready();
+  const a = { id: 'a'.repeat(48), steerId: 'b'.repeat(48), text: '追加本条' };
+  const b = { id: 'c'.repeat(48), text: '继续排队' };
+  h.requests[0]!.resolve({ ...h.conversation(0), queuedMessages: [a, b] }); await h.settle();
+  const queue = h.node('queued-messages');
+  const buttons = queue.querySelectorAll('button').filter(button => button.text === '立即执行');
+  expect(buttons).toHaveLength(1);
+  const click = buttons[0]!.onclick!(); await h.settle();
+  expect(h.requests[1]!.data).toEqual({ action: 'steer', id: a.steerId });
+  h.requests[1]!.resolve({ steered: true, queuedMessages: [b] }); await click;
+  expect(queue.text).not.toContain(a.text);
+  expect(queue.text).toContain(b.text);
+});
+
 it('creates in the selected project and opens model settings through the common controls', async () => {
   const h = harness(); await h.ready(); h.requests[0]!.resolve(h.conversation(0)); await h.settle();
   const add = h.node('tree').querySelector('.project-new')!;

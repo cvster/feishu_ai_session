@@ -4,13 +4,14 @@ import { resolve } from 'node:path';
 import type { AgentAdapter, AgentEvent, AgentRun, AgentRunOptions } from '../types';
 import { checkAgentAvailability } from '../preflight';
 import { resolveModelArg, resolveReasoningEffort } from '../models';
-import { PiClient, piCommand, piSessionId, type PiOptions } from './client';
+import { PiClient, PiRpcRejected, piCommand, piSessionId, type PiOptions } from './client';
 import { listPiModels } from './models';
 import { PiSessionFiles } from './sessions';
 import { piText } from './conversation';
 
 export class PiAdapter implements AgentAdapter {
   readonly id = 'pi'; readonly displayName = 'Pi';
+  readonly canSteerRun = true;
   constructor(readonly options: PiOptions = {}) {}
   checkAvailability() { const c = piCommand(this.options); return checkAgentAvailability({ agentId: this.id,
     agentName: this.displayName, command: c.binary, binaryPath: c.binary, args: [...c.args, '--version'] }); }
@@ -18,7 +19,8 @@ export class PiAdapter implements AgentAdapter {
   listModels(options: { cwd?: string } = {}) { return listPiModels(this.options, options.cwd); }
   run(opts: AgentRunOptions): AgentRun {
     const queue: AgentEvent[] = []; let wake: (() => void) | undefined;
-    let ended = false, stopping = false, sent = false, client: PiClient | undefined, sessionId: string | undefined;
+    let ended = false, stopping = false, sent = false, streaming = false;
+    let client: PiClient | undefined, sessionId: string | undefined;
     let resolveSettled!: (event: any) => void, rejectSettled!: (error: Error) => void;
     const settled = new Promise<any>((yes, no) => { resolveSettled = yes; rejectSettled = no; }); void settled.catch(() => {});
     const push = (event: AgentEvent) => {
@@ -71,7 +73,7 @@ export class PiAdapter implements AgentAdapter {
         rejectSettled(Error('Pi 扩展请求交互，请在 Pi 原工具处理；本次未自动回答')); void client?.request('abort').catch(() => {});
       }
       // agent_end can be followed by automatic retries/compaction. Only settled is terminal.
-      if (event.type === 'agent_settled') resolveSettled(event);
+      if (event.type === 'agent_settled') { streaming = false; resolveSettled(event); }
     };
     const task = (async () => {
       try {
@@ -103,16 +105,11 @@ export class PiAdapter implements AgentAdapter {
           const available = (await client.request('get_available_thinking_levels'))?.levels;
           if (!Array.isArray(available) || !available.includes(effort) || state.thinkingLevel !== effort) throw Error('Pi 已选推理档位不可用，请刷新设置');
         }
-        const images: { type: 'image'; data: string; mimeType: string }[] = [];
-        for (const path of opts.images ?? []) {
-          const bytes = await readFile(path), ext = path.toLowerCase().split('.').at(-1);
-          const mimeType = ({ png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' } as Record<string, string>)[ext ?? ''];
-          if (!mimeType || bytes.length > 25 * 1024 * 1024) throw Error('Pi 图片格式不支持或文件过大');
-          images.push({ type: 'image', data: bytes.toString('base64'), mimeType });
-        }
+        const images = await piImages(opts.images);
         push({ type: 'system', sessionId, cwd: opts.cwd, model: selected, reasoningEffort: state.thinkingLevel });
         if (stopping) { push({ type: 'done', sessionId, terminationReason: 'interrupted' }); return; }
         sent = true;
+        streaming = true;
         submittedAt = Date.now();
         const response = await client.request('prompt', { message: opts.prompt, ...(images.length ? { images } : {}) });
         if (response?.disposition !== 'started') throw Error('Pi 未启动本次请求（已处理或排队）；未自动重发');
@@ -133,6 +130,21 @@ export class PiAdapter implements AgentAdapter {
     })();
     return { runId: opts.runId,
       events: { async *[Symbol.asyncIterator]() { while (!ended || queue.length) { if (queue.length) yield queue.shift()!; else await new Promise<void>(done => { wake = done; }); } } },
+      async steer(input) {
+        if (!client || !streaming || ended || stopping) return false;
+        const images = await piImages(input.images).catch(() => undefined);
+        if (!images || !streaming || ended || stopping) return false;
+        const state = await client.request('get_state', {}, 3000).catch(() => undefined);
+        if (!state?.isStreaming || !streaming || ended || stopping) return false;
+        try {
+          const reply = await client.request('steer', { message: input.prompt, ...(images.length ? { images } : {}) }, 7500);
+          if (reply?.disposition === 'queued' || reply?.disposition === 'handled') return true;
+          throw Error('Pi 未返回追加回执');
+        } catch (error) {
+          if (error instanceof PiRpcRejected) return false;
+          throw error;
+        }
+      },
       async stop() {
         stopping = true;
         if (client && sent && !ended) {
@@ -146,4 +158,15 @@ export class PiAdapter implements AgentAdapter {
       },
     };
   }
+}
+
+async function piImages(paths: readonly string[] = []) {
+  const images: { type: 'image'; data: string; mimeType: string }[] = [];
+  for (const path of paths) {
+    const bytes = await readFile(path), ext = path.toLowerCase().split('.').at(-1);
+    const mimeType = ({ png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' } as Record<string, string>)[ext ?? ''];
+    if (!mimeType || bytes.length > 25 * 1024 * 1024) throw Error('Pi 图片格式不支持或文件过大');
+    images.push({ type: 'image', data: bytes.toString('base64'), mimeType });
+  }
+  return images;
 }

@@ -62,7 +62,12 @@ it('reports the turn id while the native run is still in flight',async()=>{
   for await(const event of run.events){events.push(event);if(event.type==='system'&&event.turnId)break;}
   expect(events.at(-1)).toMatchObject({type:'system',turnId:expect.any(String)});
   expect(events.some(e=>e.type==='done')).toBe(false);
+  expect(await run.steer!({runId:'next',prompt:'追加消息'})).toBe(true);
   await run.stop();expect(await run.waitForExit(5000)).toBe(true);
+  expect(await run.steer!({runId:'late',prompt:'已结束'})).toBe(false);
+  expect((await h.requests()).filter(row=>row.type==='prompt'||row.type==='steer')).toMatchObject([
+    {type:'prompt',message:'wait'}, {type:'steer',message:'追加消息'},
+  ]);
 });
 it('never links a message the user typed in Pi onto the bridge job',async()=>{  const h=await harness('extra-native');const first=await h.collect();const id=first.find(e=>e.type==='system')?.sessionId!;
   const second=await h.collect({sessionId:id});

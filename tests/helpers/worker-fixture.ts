@@ -9,16 +9,18 @@ import { DurableClaudeAdapter } from '../../src/worker/adapter';
 import type { WorkerSessionService } from '../../src/worker/protocol';
 export const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-export async function fixture(toolId: 'codex' | 'claude' | 'zcode' | 'kilo' | 'dsh' | 'pi' = 'claude', sessions?: WorkerSessionService) {
+export async function fixture(toolId: 'codex' | 'claude' | 'zcode' | 'kilo' | 'dsh' | 'pi' = 'claude', sessions?: WorkerSessionService,
+  steer?: import('../../src/agent/types').AgentRun['steer']) {
   const dir = await mkdtemp(join(tmpdir(), 'durable-worker-')); cleanups.push(() => rm(dir, { recursive: true, force: true }));
   let finish!: () => void;
   const barrier = new Promise<void>(resolve => { finish = resolve; });
   const calls: AgentRunOptions[] = [];
   const stop = vi.fn(async () => { finish(); });
   const raw: AgentAdapter = { id: toolId, displayName: toolId, isAvailable: async () => true,
-    run(options) { calls.push(options); return { runId: options.runId, stop, waitForExit: async () => true,
+    ...(steer ? { canSteerRun: true } : {}),
+    run(options) { calls.push(options); return { runId: options.runId, stop, steer, waitForExit: async () => true,
       events: { async *[Symbol.asyncIterator]() {
-        yield { type: 'system', sessionId: options.sessionId ?? options.initialSessionId ?? 'native', cwd: options.cwd } as AgentEvent;
+        yield { type: 'system', sessionId: options.threadId ?? options.sessionId ?? options.initialSessionId ?? 'native', cwd: options.cwd, ...(steer || sessions?.steerTurn ? {turnId:'current-turn'} : {}) } as AgentEvent;
         yield { type: 'text', delta: 'before restart\n' } as AgentEvent;
         await barrier;
         if (stop.mock.calls.length) yield { type: 'done', terminationReason: 'interrupted' } as AgentEvent;

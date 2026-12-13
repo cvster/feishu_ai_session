@@ -12,6 +12,8 @@ export function piSessionId(id: string): string {
   return id;
 }
 
+export class PiRpcRejected extends Error {}
+
 /** Owns a single Pi RPC process. Never writes to another terminal's stdin. */
 export class PiClient {
   private child;
@@ -43,7 +45,9 @@ export class PiClient {
           const request = this.pending.get(frame.id);
           if (!request) continue;
           this.pending.delete(frame.id); clearTimeout(request.timer);
-          if (frame.command !== request.command || frame.success !== true) request.reject(Error(`Pi ${request.command} 请求被拒绝，请在 Pi 检查配置`));
+          if (frame.command !== request.command) request.reject(Error('Pi RPC 响应命令不匹配'));
+          else if (frame.success === false) request.reject(new PiRpcRejected(`Pi ${request.command} 请求被拒绝，请在 Pi 检查配置`));
+          else if (frame.success !== true) request.reject(Error('Pi RPC 响应状态无效'));
           else request.resolve(frame.data);
         } else for (const listener of this.listeners) listener(frame);
       }

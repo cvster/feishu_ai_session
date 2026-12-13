@@ -17,13 +17,14 @@ const emit = e => process.stdout.write(JSON.stringify(e) + '\n');
 const persist = () => { fs.mkdirSync(path.dirname(sessionFile), { recursive: true }); fs.writeFileSync(sessionFile, [header, ...entries].map(e => JSON.stringify(e)).join('\n') + '\n', { mode: 0o600 }); };
 const append = entry => { const e = { id: randomUUID(), parentId: entries.at(-1)?.id ?? null, timestamp: new Date().toISOString(), ...entry }; entries.push(e); persist(); return e; };
 let buffer = '';
+let streaming = false;
 process.stdin.setEncoding('utf8');process.stdin.on('data', chunk => { buffer += chunk; let i; while ((i=buffer.indexOf('\n'))>=0) {const line=buffer.slice(0,i);buffer=buffer.slice(i+1);if(line)handle(JSON.parse(line));}});
 function handle(c) {
   fs.appendFileSync(requests, JSON.stringify({ ...c, argv: args }) + '\n');
   const reply = data => emit({ type: 'response', command: c.type, id: c.id, success: true, data });
   if (c.type === 'get_state') {
     if (mode === 'malformed') { process.stdout.write('not json\n'); return; }
-    return reply({ sessionId: header.id, sessionFile, sessionName: name, model, thinkingLevel, isStreaming: false, isCompacting: false });
+    return reply({ sessionId: header.id, sessionFile, sessionName: name, model, thinkingLevel, isStreaming: streaming, isCompacting: false });
   }
   if (c.type === 'get_available_models') return reply({ models: [model, { provider:'other',id:'model/one',name:'Other',reasoning:false }] });
   if (c.type === 'set_model') { model = { provider: c.provider, id: c.modelId, reasoning: c.provider === 'tars' }; return reply(model); }
@@ -31,7 +32,11 @@ function handle(c) {
   if (c.type === 'set_session_name') { name=c.name; append({ type:'session_info',name }); return reply(); }
   if (c.type === 'clone') { header={...header,id:randomUUID(),parentSession:sessionFile};sessionFile=path.join(path.dirname(sessionFile),header.id+'.jsonl');persist();return reply({cancelled:false}); }
   if (c.type === 'get_entries') return reply({ entries, leafId: entries.at(-1)?.id ?? null });
-  if (c.type === 'abort') { reply();emit({type:'agent_settled',aborted:true});return; }
+  if (c.type === 'abort') { streaming=false;reply();emit({type:'agent_settled',aborted:true});return; }
+  if (c.type === 'steer' && streaming) {
+    append({ type: 'message', message: { role: 'user', content: c.message } });
+    return reply({ disposition: 'queued' });
+  }
   if (c.type === 'prompt') {
     append({type:'model_change',provider:model.provider,modelId:model.id});append({type:'thinking_level_change',thinkingLevel});
     if(name)append({type:'session_info',name});
@@ -41,7 +46,7 @@ function handle(c) {
     // `late-write` models a Pi build that answers `prompt` before the entry is on disk.
     if (mode !== 'late-write') append({type:'message',message:{role:'user',content:userContent,timestamp:Date.now()}});
     if(mode==='disconnect'){process.stderr.write('CREDENTIAL_SECRET');process.exit(1);}
-    reply({disposition:'started'});
+    streaming = true;reply({disposition:'started'});
     if(mode==='wait')return;
     const writeUser = () => append({type:'message',message:{role:'user',content:userContent,timestamp:Date.now()}});
     // `late-write` models a Pi build that answers `prompt` before the entry is on disk:
@@ -56,7 +61,7 @@ function handle(c) {
     emit({type:'tool_execution_end',toolCallId:'tool',toolName:'read',result:{content:[{type:'text',text:'file'}]},isError:false});
     const message={role:'assistant',content:[{type:'text',text}],model:model.id,provider:model.provider,stopReason:mode==='model-error'?'error':'stop',errorMessage:'CREDENTIAL_SECRET',usage:{input:2,output:3,cost:{total:0}}};
     append({type:'message',message});emit({type:'message_end',message});emit({type:'agent_end',messages:[message]});
-    setTimeout(()=>emit({type:'agent_settled',aborted:false}),30);
+    setTimeout(()=>{streaming=false;emit({type:'agent_settled',aborted:false});},30);
     }
   }
   emit({type:'response',command:c.type,id:c.id,success:false,error:'CREDENTIAL_SECRET'});

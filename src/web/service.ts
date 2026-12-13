@@ -462,6 +462,19 @@ export class PersonalSessionService {
       throw new WebError(409, '消息已开始处理或已移除，未停止当前任务');
     return { removed: true, queuedMessages: this.queuedFor(session.scope) };
   }
+  async steerQueuedMessage(id: string, steerId: string) {
+    if (!/^[a-f0-9]{48}$/.test(steerId)) throw new WebError(400, '排队消息 ID 无效');
+    const owner = this.owner(), { session } = await this.resolve(id);
+    this.assertBinding(id, session.scope);
+    if (this.owner() !== owner) throw new WebError(409, '所有者已变化');
+    try {
+      if (await this.deps.controls.messageQueue?.steer?.(session.scope, steerId, owner))
+        return { steered: true, queuedMessages: this.queuedFor(session.scope) };
+    } catch (error) {
+      throw new WebError(409, error instanceof Error ? error.message : '无法立即执行排队消息');
+    }
+    throw new WebError(409, '当前任务或排队消息已变化，请刷新后查看');
+  }
   async rename(id: string, name: string) {
     name = name.trim(); if (!name || name.length > 100 || /[\u0000-\u001f]/.test(name)) throw new WebError(400, '名称需为 1–100 字');
     this.owner();
@@ -628,8 +641,27 @@ export class PersonalSessionService {
       const jobs = allJobs.filter(j => (scopes.has(j.options.delivery?.scope??'') || scopes.has(sharedJobPersonalScope(this.deps.controls, this.deps.catalog, j)??'')) &&
         j.options.delivery?.sourceId === b.sourceId && j.options.delivery.botAppId === this.deps.controls.profileConfig.accounts.app.id);
       const linkedTurns = new Set<string>();
+      const steeredTargets = new Set(jobs.flatMap(job => job.queue?.steeredInto ? [job.queue.steeredInto] : []));
       for (const job of jobs) {
         if(isJobWaiting(job))continue;
+        if (job.queue?.steeredInto) {
+          if ((job.options.threadId ?? job.options.sessionId ?? job.options.initialSessionId) !== b.nativeId) continue;
+          const inputs = receipts.filter(r => r.scope === job.options.delivery!.scope &&
+            job.options.delivery?.messageIds?.includes(messageRequestId(r.message)));
+          const receiptIds = new Set(inputs.map(r => 'receipt:' + r.message.messageId));
+          for (let i = turns.length - 1; i >= 0; i--) if (receiptIds.has(turns[i]!.id)) turns.splice(i, 1);
+          if (b.toolId === 'pi') {
+            // Pi writes a separate user entry for an in-run steer. The worker's
+            // original reply already owns that output.
+            const steered = native?.turns.filter(turn => !linkedTurns.has(turn.id) && turn.input === job.options.prompt &&
+              turn.createdAtMs >= (job.queue!.dispatchedAt ?? job.updatedAt));
+            if (steered?.length === 1) linkedTurns.add(steered[0]!.id);
+          }
+          if (inputs.length) turns.push({ id: 'job:' + job.id, origin: 'bridge', input: inputs.map(r => r.message.content).join('\n\n'),
+            answer: '', status: job.status, statusText: job.status === 'completed' ? '已追加到当前任务' : '追加结果未确认',
+            requestIds: inputs.flatMap(r => requests.get(r.message.messageId) ?? []), createdAtMs: job.updatedAt });
+          continue;
+        }
         const cacheKey = b.sourceId + ':' + job.id;
         let view = this.jobs.get(cacheKey);
         if (!view) { view = { cursor: 0, state: structuredClone(startRunRuntime(initialState, job.createdAt)) }; this.jobs.set(cacheKey, view); }
@@ -657,7 +689,7 @@ export class PersonalSessionService {
         const input = inputs.length ? inputs.map(r => r.message.content).join('\n\n') : nativeTurn?.input;
         if (!input) continue;
         const status = job.status === 'running' ? (view.state.footer === 'waiting_input' ? 'waiting_input' : 'running') : job.status;
-        let state = shared ? view.state : nativeTurn?.state ?? view.state;
+        let state = shared || (b.toolId === 'pi' && steeredTargets.has(job.id)) ? view.state : nativeTurn?.state ?? view.state;
         if (shared && this.deps.controls.auxiliaryApprovals) state = await this.deps.controls.auxiliaryApprovals.review(job.options.delivery!.scope, job.id, job.options.delivery!.replyTo, state);
         if (shared && !scopes.has(sharedJobPersonalScope(this.deps.controls, this.deps.catalog, job)??'')) continue;
         const terminal = { accepted: 'running', running: 'running', completed: 'done', failed: 'error', interrupted: 'interrupted', unknown: state.terminal }[job.status] as RunState['terminal'];

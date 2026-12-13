@@ -13,6 +13,10 @@ export function queueFooter(items: QueuedMessage[]): object[] {
       { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center', elements: [
         { tag: 'div', text: { tag: 'plain_text', content: queuePreview(item.text), lines: 1 } },
       ] },
+      ...(item.steerId ? [{ tag: 'column', width: 'auto', vertical_align: 'center', elements: [
+        { tag: 'button', text: { tag: 'plain_text', content: '立即执行' }, type: 'primary',
+          behaviors: [{ type: 'callback', value: { cmd: 'queue.steer', arg: item.steerId } }] },
+      ] }] : []),
       { tag: 'column', width: 'auto', vertical_align: 'center', elements: [{ tag: 'button', text: { tag: 'plain_text', content: '删除' }, type: 'danger',
         behaviors: [{ type: 'callback', value: { cmd: 'queue.remove', arg: item.id } }] }] },
     ] };

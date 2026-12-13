@@ -6,7 +6,7 @@ import type { CodexInputAnswers, CodexInputRequest } from '../session/codex-user
 /** Transport capabilities, independent of provider-specific compatibility flags. */
 export interface WorkerCapabilities {
   apiVersion: 2;
-  jobs: { submit: true; read: true; stop: true; eventCursor: true; persistentQueue?: true };
+  jobs: { submit: true; read: true; stop: true; eventCursor: true; persistentQueue?: true; steer?: true };
   models: boolean;
   reasoningMapping?: boolean;
   sessions: { list: boolean; history: boolean; rename: boolean; archive: boolean; fork: boolean; archiveEffect?: 'delete' };
@@ -62,6 +62,7 @@ export interface WorkerSessionService {
   receiveInput?(prompt: import('../session/codex-user-input').CodexInputPrompt): void;
   /** Synchronous observation of a native blocking prompt; never submits input. */
   waitingForInput?(nativeId: string): boolean;
+  steerTurn?(nativeId: string, turnId: string, input: AgentRunOptions): Promise<boolean>;
 }
 export type WorkerErrorCode = 'invalid-request' | 'unauthorized' | 'not-found' | 'unsupported-operation' | 'busy' | 'conflict' | 'unavailable' | 'internal-error';
 
@@ -89,7 +90,7 @@ export interface WorkerSubmission {
 
 export type JobStatus = 'accepted' | 'running' | 'completed' | 'failed' | 'interrupted' | 'unknown';
 export interface WorkerJob extends WorkerSubmission {
-  queue?: { version: 1; sequence: number; dispatchedAt?: number; recoveryPending?: boolean; nativeId?:string };
+  queue?: { version: 1; sequence: number; dispatchedAt?: number; recoveryPending?: boolean; nativeId?:string; activeTurnId?: string; steeredInto?: string };
   version: 1;
   id: string;
   fingerprint: string;
@@ -105,3 +106,13 @@ export interface WorkerJobListUpdate { cursor: string; reset: boolean; jobs: Wor
 export interface WorkerEndpoint { version: 1; url: string; token: string; pid: number }
 export const isJobActive = (job: WorkerJob): boolean => job.status === 'accepted' || job.status === 'running';
 export const isJobWaiting = (job:WorkerJob):boolean => job.status==='accepted'&&job.enqueue===true&&job.queue?.version===1&&!job.queue.dispatchedAt;
+export const jobNativeId = (job: WorkerJob) => job.queue?.nativeId ?? job.options.threadId ?? job.options.sessionId ?? job.options.initialSessionId;
+export function canSteerQueuedJob(queued: WorkerJob, active: WorkerJob): boolean {
+  const from = queued.options.delivery, into = active.options.delivery;
+  const native = jobNativeId(queued);
+  return isJobWaiting(queued) && active.status === 'running' && !!active.queue?.activeTurnId && !!native && native === jobNativeId(active) &&
+    !!from?.policyFingerprint && !!into && from.scope === into.scope && from.botAppId === into.botAppId &&
+    from.sourceId === into.sourceId && from.policyFingerprint === into.policyFingerprint &&
+    !!queued.options.cwd && queued.options.cwd === active.options.cwd && queued.options.accessMode === active.options.accessMode &&
+    queued.options.sandbox === active.options.sandbox && queued.options.permissionMode === active.options.permissionMode;
+}

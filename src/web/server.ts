@@ -171,7 +171,10 @@ export async function startBridgeWeb(options: { configPath: string; service: Per
     if (match && req.method === 'POST') {
       const input = await body(req);
       if (match[2] === 'a2a') { respond(res, 201, await options.service.createA2a(match[1]!, input)); return; }
-      if (match[2] === 'queue' && typeof input.id === 'string') { respond(res, 200, await options.service.removeQueuedMessage(match[1]!, input.id)); return; }
+      if (match[2] === 'queue' && typeof input.id === 'string') {
+        if (input.action === 'steer') { respond(res, 200, await options.service.steerQueuedMessage(match[1]!, input.id)); return; }
+        if (input.action === undefined) { respond(res, 200, await options.service.removeQueuedMessage(match[1]!, input.id)); return; }
+      }
       if (match[2] === 'send' && typeof input.requestId === 'string' && typeof input.text === 'string') { respond(res, 202, await options.service.send(match[1]!, input.requestId, input.text)); return; }
       if (match[2] === 'favorite' && typeof input.favorite === 'boolean') { respond(res, 200, await options.service.favorite(match[1]!, input.favorite)); return; }
       if (match[2] === 'rename' && typeof input.name === 'string') { respond(res, 200, await options.service.rename(match[1]!, input.name)); return; }

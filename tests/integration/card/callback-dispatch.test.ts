@@ -71,6 +71,19 @@ describe('signed card callback dispatch', () => {
     expect(later.stopped).toBe(false); expect(h.pending.snapshot()).toEqual([]);
   });
 
+  it('routes immediate execution to the queue without stopping the current run', async () => {
+    const h = await createHarness();
+    const active = h.agent.run({ runId: 'active-task', prompt: 'running' }) as FakeAgentRun;
+    h.activeRuns.register('oc_group', active);
+    const steer = vi.fn(async () => true), remove = vi.fn(async () => true);
+    h.controls.messageQueue = { list: () => [], remove, steer };
+    await h.dispatch({ cmd: 'queue.steer', arg: 'current-queue-token' });
+    expect(steer).toHaveBeenCalledWith('oc_group', 'current-queue-token', 'ou_operator');
+    expect(remove).not.toHaveBeenCalled();
+    expect(active.stopped).toBe(false);
+    expect(h.pending.snapshot()).toEqual([]);
+  });
+
   it('routes legacy form answers through the common worker handler to the live request without queueing or launching a run', async () => {
     const h = await createHarness();
     const handleAction = vi.fn(async () => {});

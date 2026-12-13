@@ -86,7 +86,7 @@ interface PendingRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
-class CodexRpcError extends Error {
+export class CodexRpcError extends Error {
   override name = 'CodexRpcError';
   constructor(message: string, readonly code?: number) { super(message); }
 }
@@ -330,15 +330,16 @@ export class CodexThreadReader {
     await this.request('turn/interrupt', { threadId, turnId });
   }
 
-  /** Never resume/queue as a fallback: answers belong to this already-active turn. */
-  async steerTurn(threadId: string, expectedTurnId: string, text: string): Promise<void> {
+  /** Send input only to the expected active turn, without falling back to a new turn. */
+  async steerTurn(threadId: string, expectedTurnId: string, text: string,
+    clientUserMessageId = `lark-channel-bridge:async:${randomUUID()}`, images: readonly string[] = []): Promise<void> {
     if (!this.options.sharedServer) throw new Error('Steering requires the writer app-server');
     if (!expectedTurnId) throw new Error('expectedTurnId is required');
     await this.ensureStarted();
     try {
       const response = await this.request('turn/steer', {
-        threadId, expectedTurnId, clientUserMessageId: `lark-channel-bridge:async:${randomUUID()}`,
-        input: [{ type: 'text', text, text_elements: [] }],
+        threadId, expectedTurnId, clientUserMessageId,
+        input: [{ type: 'text', text, text_elements: [] }, ...images.map(path => ({ type: 'localImage', path }))],
       });
       if (recordValue(response.result)?.turnId !== expectedTurnId) throw new CodexAsyncAnswerUnconfirmedError();
     } catch (error) {
