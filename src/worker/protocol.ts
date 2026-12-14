@@ -62,6 +62,8 @@ export interface WorkerSessionService {
   receiveInput?(prompt: import('../session/codex-user-input').CodexInputPrompt): void;
   /** Synchronous observation of a native blocking prompt; never submits input. */
   waitingForInput?(nativeId: string): boolean;
+  /** Read the owning runtime's live state before dispatching to an existing session. */
+  canDispatch?(nativeId: string): Promise<boolean>;
   steerTurn?(nativeId: string, turnId: string, input: AgentRunOptions): Promise<boolean>;
 }
 export type WorkerErrorCode = 'invalid-request' | 'unauthorized' | 'not-found' | 'unsupported-operation' | 'busy' | 'conflict' | 'unavailable' | 'internal-error';

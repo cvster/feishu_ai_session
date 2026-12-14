@@ -29,6 +29,7 @@ export interface WorkerServerOptions {
   livenessIntervalMs?: number;
   livenessGraceMs?: number;
   recoveryIntervalMs?: number;
+  nativeQueuePollMs?: number;
 }
 class HttpError extends WorkerApiError {
   constructor(status: number, message: string, retryable = status === 429 || status === 503) {
@@ -110,6 +111,21 @@ export async function startWorkerServer(options: WorkerServerOptions) {
   };
   const persistStatus = async (job: WorkerJob, status: WorkerJob['status'], error?: string) =>
     store.put({ ...job, status, updatedAt: Date.now(), ...(error ? { error } : {}) });
+  const resolveRunOptions = (job: WorkerJob) => {
+    const input = job.options, delivery = input.delivery;
+    if (input.sessionId || input.threadId || !delivery?.scope) return input;
+    const previous = store.list().filter(j => j.id !== job.id && j.createdAt <= job.createdAt && j.queue?.dispatchedAt &&
+      j.options.delivery?.scope === delivery.scope && j.options.delivery.sourceId === delivery.sourceId &&
+      j.options.delivery.botAppId === delivery.botAppId && (!input.initialSessionId || j.options.initialSessionId === input.initialSessionId))
+      .sort((a,b) => (b.queue?.sequence ?? b.createdAt) - (a.queue?.sequence ?? a.createdAt));
+    for (const prior of previous) {
+      const init = store.snapshot(prior.id)?.events.map(row => row.event).reverse()
+        .find(event => event.type === 'system' && (event.sessionId || event.threadId));
+      if (init?.type === 'system') return { ...input, initialSessionId: undefined,
+        ...(init.threadId ? { threadId: init.threadId } : { sessionId: init.sessionId }) };
+    }
+    return input;
+  };
   const execute = async (job: WorkerJob): Promise<void> => {
     const native = job.options.threadId ?? job.options.sessionId ?? job.options.initialSessionId;
     let observedNative = native;
@@ -128,14 +144,7 @@ export async function startWorkerServer(options: WorkerServerOptions) {
     let orphanConfirmations = 0;
     try {
       if (stopped.has(job.id)) { status = 'interrupted'; return; }
-      let runOptions=job.options;
-      if(!runOptions.sessionId&&!runOptions.threadId&&runOptions.delivery?.scope){
-        const previous=store.list().filter(j=>j.id!==job.id&&j.createdAt<=job.createdAt&&j.queue?.dispatchedAt&&j.options.delivery?.scope===runOptions.delivery!.scope&&j.options.delivery.sourceId===runOptions.delivery!.sourceId&&j.options.delivery.botAppId===runOptions.delivery!.botAppId&&(!runOptions.initialSessionId||j.options.initialSessionId===runOptions.initialSessionId)).sort((a,b)=>(b.queue?.sequence??b.createdAt)-(a.queue?.sequence??a.createdAt));
-        for(const prior of previous){
-          const init=store.snapshot(prior.id)?.events.map(r=>r.event).reverse().find(e=>e.type==='system'&&(e.sessionId||e.threadId));
-          if(init?.type==='system'){runOptions={...runOptions,initialSessionId:undefined,...(init.threadId?{threadId:init.threadId}:{sessionId:init.sessionId})};break;}
-        }
-      }
+      let runOptions = resolveRunOptions(job);
       // Pending jobs written by older bridges may have copied a default model.
       const existingCodexThread = options.agent.id === 'codex' && !!runOptions.threadId;
       if (existingCodexThread && runOptions.model) {
@@ -253,6 +262,11 @@ export async function startWorkerServer(options: WorkerServerOptions) {
   };
   const scheduler=new PersistentScheduler({store,active:tasks,limit:options.maxConcurrent??2,exclusive,execute,
     blocked:job=>{const native=job.options.threadId??job.options.sessionId??job.options.initialSessionId;return !!native&&nativeLeases.has(native);},
+    ...(options.sessions?.canDispatch ? { nativeAdmission: {
+      key: (job: WorkerJob) => resolveRunOptions(job).threadId,
+      canDispatch: (id: string) => options.sessions!.canDispatch!(id),
+      pollMs: options.nativeQueuePollMs ?? 1500,
+    } } : {}),
     onError:error=>log.warn('worker','scheduler-failed',{error:String(error)})});
   let sequence=Math.max(0,...store.list().map(j=>j.queue?.sequence??0));
   const submit = async (input: WorkerSubmission): Promise<WorkerJob> => exclusive(async () => {

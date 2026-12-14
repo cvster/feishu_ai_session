@@ -18,6 +18,8 @@ export class PersistentScheduler {
   private pumping?: Promise<void>;
   private paused = false;
   private again = false;
+  private nativeChecks = new Map<string, { ready: boolean; timer?: NodeJS.Timeout }>();
+  private nativeInFlight = 0;
   constructor(
     private deps: {
       store: JobStore;
@@ -26,12 +28,52 @@ export class PersistentScheduler {
       exclusive<T>(fn: () => Promise<T>): Promise<T>;
       execute(job: WorkerJob): Promise<void>;
       blocked?(job: WorkerJob): boolean;
+      nativeAdmission?: {
+        key(job: WorkerJob): string | undefined;
+        canDispatch(key: string): Promise<boolean>;
+        pollMs: number;
+      };
       onError(error: unknown): void;
     },
   ) {}
   pause() {
     this.paused = true;
+    for (const check of this.nativeChecks.values()) clearTimeout(check.timer);
+    this.nativeChecks.clear();
   }
+
+  private nativeBlocked(job: WorkerJob): boolean {
+    const admission = this.deps.nativeAdmission;
+    const key = admission?.key(job);
+    if (!admission || !key) return false;
+    const existing = this.nativeChecks.get(key);
+    if (existing) return !existing.ready;
+    if (this.nativeInFlight >= this.deps.limit) return true;
+    const check: { ready: boolean; timer?: NodeJS.Timeout } = { ready: false };
+    this.nativeChecks.set(key, check);
+    this.nativeInFlight++;
+    // Do not hold the scheduler lock while waiting on the desktop app server.
+    void Promise.resolve().then(() => admission.canDispatch(key)).catch(() => false).then(ready => {
+      this.nativeInFlight--;
+      if (this.paused) return;
+      check.ready = ready;
+      check.timer = setTimeout(() => {
+        this.nativeChecks.delete(key);
+        this.kick();
+      }, admission.pollMs);
+      check.timer.unref();
+      this.kick();
+    });
+    return true;
+  }
+
+  private consumeNativeCheck(job: WorkerJob) {
+    const key = this.deps.nativeAdmission?.key(job);
+    if (!key) return;
+    clearTimeout(this.nativeChecks.get(key)?.timer);
+    this.nativeChecks.delete(key);
+  }
+
   kick(): void {
     if (this.paused) return;
     if (this.pumping) {
@@ -57,7 +99,7 @@ export class PersistentScheduler {
                 (a.queue?.sequence ?? a.createdAt) - (b.queue?.sequence ?? b.createdAt) ||
                 a.id.localeCompare(b.id),
             )
-            .find((j) => !jobKeys(j).some((k) => locked.has(k)) && !this.deps.blocked?.(j));
+            .find((j) => !jobKeys(j).some((k) => locked.has(k)) && !this.deps.blocked?.(j) && !this.nativeBlocked(j));
           if (!next) break;
           const dispatched = {
             ...next,
@@ -68,6 +110,7 @@ export class PersistentScheduler {
             },
           };
           // Persist the uncertain boundary BEFORE any adapter/preflight/spawn.
+          this.consumeNativeCheck(next);
           await this.deps.store.put(dispatched);
           const task = Promise.resolve()
             .then(() => this.deps.execute(dispatched))

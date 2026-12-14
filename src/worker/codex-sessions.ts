@@ -134,6 +134,10 @@ export function createCodexWorkerSessions(options: CodexThreadReaderOptions, sou
   };
   const provider = nativeSessionOperations({ id: 'codex', sourceId, agent });
   return { nativeNames: true, list, conversation, questions,
+    async canDispatch(id) {
+      const status = (await reader.readThreadMetadata(id)).status?.type;
+      return status === 'idle' || status === 'notLoaded';
+    },
     async steerTurn(id, turnId, input) {
       try {
         await reader.steerTurn(id, turnId, input.prompt, `lark-channel-bridge:steer:${input.runId}`, input.images);

@@ -121,6 +121,43 @@ it('persists waiting jobs across a graceful drain/restart and never dispatches w
   expect((await c.submit(h.input('pending'))).id).toBe(next.id);
   h.finish.get('pending')!();
 });
+it('keeps Codex work in the Worker queue while a desktop turn is active or unavailable', async () => {
+  const h = await setup();
+  let desktop: 'active' | 'idle' | 'unavailable' = 'active';
+  const canDispatch = vi.fn(async (threadId: string) => {
+    if (threadId !== 'A') return true;
+    if (desktop === 'unavailable') throw new Error('desktop unavailable');
+    return desktop === 'idle';
+  });
+  const server = await startWorkerServer({
+    stateDir: h.dir, agent: { ...h.agent, id: 'codex' }, sourceId: 's', botAppId: 'a', maxConcurrent: 2,
+    nativeQueuePollMs: 25,
+    sessions: { list: async () => [], history: async () => undefined, canDispatch },
+  });
+  cleanup.push(() => server.close());
+  const client = new WorkerClient(h.dir, 's', 'a', 'codex');
+  const input = (name: string, threadId: string): WorkerSubmission => ({
+    ...h.input(name), options: { ...h.input(name).options, threadId, sessionId: undefined },
+  });
+  const first = await client.submit(input('first', 'A'));
+  const second = await client.submit(input('second', 'A'));
+  await client.submit(input('other', 'B'));
+  await vi.waitFor(() => expect(h.calls.map(row => row.prompt)).toEqual(['other']));
+  expect((await client.snapshot(first.id)).job.queue?.dispatchedAt).toBeUndefined();
+  expect((await client.snapshot(second.id)).job.queue?.dispatchedAt).toBeUndefined();
+
+  desktop = 'unavailable';
+  const before = canDispatch.mock.calls.length;
+  await vi.waitFor(() => expect(canDispatch.mock.calls.length).toBeGreaterThan(before));
+  expect(h.calls.map(row => row.prompt)).toEqual(['other']);
+  desktop = 'idle';
+  await vi.waitFor(() => expect(h.calls.map(row => row.prompt)).toEqual(['other', 'first']));
+  expect((await client.snapshot(second.id)).job.queue?.dispatchedAt).toBeUndefined();
+  h.finish.get('first')!();
+  await vi.waitFor(() => expect(h.calls.map(row => row.prompt)).toEqual(['other', 'first', 'second']));
+  h.finish.get('other')!();
+  h.finish.get('second')!();
+});
 it('resumes the first confirmed native session for subsequent queued creation requests', async () => {
   const h = await setup();
   const server = await startWorkerServer({

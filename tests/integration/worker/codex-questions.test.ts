@@ -73,6 +73,16 @@ it('stops at metadata for idle threads without pending input', async () => {
   expect(mocks.reader.readThread).not.toHaveBeenCalled();
   expect(mocks.reader.listArchivedThreadIds).not.toHaveBeenCalled();
 });
+it('admits dispatch only after the shared Codex server confirms the thread is inactive', async () => {
+  const h = await fixture();
+  for (const type of ['active', undefined, 'systemError', 'idle', 'notLoaded']) {
+    mocks.snapshot.status = type ? { type } : undefined;
+    expect(await h.sessions.canDispatch!('thread')).toBe(type === 'idle' || type === 'notLoaded');
+  }
+  expect(mocks.reader.readThreadMetadata).toHaveBeenCalledWith('thread');
+  expect(mocks.reader.readLatestThreadTurn).not.toHaveBeenCalled();
+  expect(mocks.reader.readThread).not.toHaveBeenCalled();
+});
 it('does not scan archived history for an unloaded thread with no pending questions', async () => {
   mocks.snapshot.status.type = 'notLoaded';
   mocks.snapshot.turns[0].status = 'completed';
