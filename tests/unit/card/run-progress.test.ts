@@ -24,8 +24,9 @@ it('shows thinking and parallel tool progress, hides all details, and keeps summ
   expect(runProgress(state)).toEqual(['🧠 思考完成', '🧰 2 个工具调用（已完成）']);
   state = reduce(state, { type: 'text', delta: 'answer\n'.repeat(200) });
   state = reduce(state, { type: 'done', terminationReason: 'normal' });
-  const finished = renderCard(state, { auxiliary: true, auxiliaryPreviousReply: true }) as { body: { elements: { tag: string; content?: string }[] } };
-  expect(finished.body.elements.filter(e => e.tag === 'markdown').map(e => e.content)).toEqual(runProgress(state));
+  const finished = renderCard(state, { auxiliary: true, auxiliaryPreviousReply: true }) as
+    { body: { elements: { tag: string; content?: string; text_size?: string }[] } };
+  expect(finished.body.elements.filter(e => e.tag === 'markdown' && e.text_size === 'notation').map(e => e.content)).toEqual(runProgress(state));
   expect(finished.body.elements.some(e => e.tag === 'collapsible_panel')).toBe(true);
 });
 

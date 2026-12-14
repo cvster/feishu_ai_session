@@ -1,3 +1,5 @@
+export const FOLDED_REPLY_PANEL_ID = 'reply_details';
+
 interface CompletedReply {
   messageId: string;
   createdAt: number;

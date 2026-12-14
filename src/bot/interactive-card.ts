@@ -1,3 +1,5 @@
+import { FOLDED_REPLY_PANEL_ID } from '../card/reply-folding';
+
 export const INTERACTIVE_CARD_PLACEHOLDER = '[interactive card]';
 const MAX_CARD_CHARS = 1_000_000;
 const MAX_TEXT_CHARS = 60_000;
@@ -66,10 +68,11 @@ export function expandInteractiveCard(flattenedContent: string, rawJsonContent: 
     if (depth > 30 || ++count > 10_000 || characters >= MAX_TEXT_CHARS) { truncated = true; return; }
     value = decode(value);
     if (Array.isArray(value)) {
-      // Folded auxiliary replies contain a short preview followed by the full answer.
+      // Folded replies contain a short preview followed by the full answer.
       const full = bridge ? value.find(item => {
         const panel = object(item);
-        return panel?.tag === 'collapsible_panel' && textValue(object(panel.header)?.title) === '查看详细说明（点击展开 / 收起）';
+        return panel?.tag === 'collapsible_panel' && (panel.element_id === FOLDED_REPLY_PANEL_ID ||
+          textValue(object(panel.header)?.title) === '查看详细说明（点击展开 / 收起）');
       }) : undefined;
       for (const child of full ? [full] : value) { walk(child, depth + 1); if (truncated) break; }
       return;

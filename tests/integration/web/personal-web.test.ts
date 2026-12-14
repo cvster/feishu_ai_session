@@ -545,9 +545,12 @@ it.each(['codex', 'zcode', 'kilo'] as const)('syncs Web/group/native messages th
   const [a, b] = await Promise.all([h.request('/api/sessions/' + id + '/send', input), h.request('/api/sessions/' + id + '/send', input)]);
   expect([a.status, b.status]).toEqual([202, 202]); expect(h.create).not.toHaveBeenCalled(); expect(h.enqueue).toHaveBeenCalledOnce();
   await vi.waitFor(() => expect(h.calls).toHaveLength(1)); expect(h.calls[0]?.prompt).toBe(input.text);
-  await h.replies.runNow(); expect(h.create).toHaveBeenCalledOnce();
+  await vi.waitFor(async () => {
+    await h.replies.runNow();
+    expect(JSON.stringify(vi.mocked(h.channel.updateCardById).mock.calls)).toContain('before restart');
+  });
+  expect(h.create).toHaveBeenCalledOnce();
   expect(JSON.parse((h.create.mock.calls[0] as any)[0].data.content)).toEqual({ text: '来自网页\n' + input.text });
-  expect(JSON.stringify(vi.mocked(h.channel.updateCardById).mock.calls)).toContain('before restart');
   const abort = new AbortController(); const response = await fetch(h.web.url + '/api/events?session=' + id, { signal: abort.signal });
   const reader = response.body!.getReader(); let streamed = '';
   await vi.waitFor(async () => { if (!streamed.includes('before restart')) streamed += new TextDecoder().decode((await reader.read()).value); expect(streamed).toContain('before restart'); });

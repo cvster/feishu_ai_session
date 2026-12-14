@@ -1,5 +1,6 @@
 import { queueFooter } from './queue-footer';
 import { foldedAnswerPreview } from './final-answer';
+import { FOLDED_REPLY_PANEL_ID } from './reply-folding';
 import type { QueuedMessage } from '../bot/message-queue';
 import type { FooterStatus, RunState } from './run-state';
 import { renderColoredRunStatus } from './run-status-render';
@@ -78,7 +79,7 @@ function replyContent(blocks: Array<{ kind: 'text'; content: string }>, collapse
 
 function auxiliaryDetails(elements: object[]): object {
   return {
-    tag: 'collapsible_panel', expanded: false,
+    tag: 'collapsible_panel', element_id: FOLDED_REPLY_PANEL_ID, expanded: false,
     header: panelHeader('展开全文'),
     border: { color: 'grey', corner_radius: '5px' },
     vertical_spacing: '8px', padding: '8px', elements,
