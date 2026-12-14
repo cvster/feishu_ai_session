@@ -107,7 +107,7 @@ function splitFoldedReply(input: object, tailCount?: number): object[] {
     const wrapped = { ...part, body: { ...part.body, elements: [details] } };
     if (index !== 0 || !preview.length) return wrapped;
     const withPreview = { ...wrapped, body: { ...wrapped.body, elements: [...preview, details] } };
-    return cardBytes(withPreview) <= CARD_BUDGET_BYTES + 1000 ? withPreview : wrapped;
+    return cardBytes(withPreview) <= CARD_BUDGET_BYTES + 2000 ? withPreview : wrapped;
   });
 }
 

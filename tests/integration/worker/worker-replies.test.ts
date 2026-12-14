@@ -420,9 +420,13 @@ it.each([
     expect(h.channel.createCard).toHaveBeenCalledTimes(2);
     const ledger = JSON.parse(await readFile(h.statePath, 'utf8')).deliveries;
     expect(ledger[first.job.id]).toMatchObject({ replyFolded: true });
+    expect(ledger[first.job.id].foldedPanel).toBe(length > 1000 ? true : undefined);
     expect(ledger[next.id]).toMatchObject({ replyFolded: false });
+    first.events = first.events.map(row => row.event.type === 'text'
+      ? { ...row, event: { ...row.event, delta: '**修正后的结论。**' } } : row);
     expect(await publisher.refreshMessage(h.options.delivery!.scope, 'message-1')).toBe(true);
     expect(JSON.stringify(updates.mock.calls.filter(([id]) => id === 'card-1').at(-1)![1]).includes('collapsible_panel')).toBe(length > 1000);
+    expect(JSON.stringify(updates.mock.calls.filter(([id]) => id === 'card-1').at(-1)![1])).toContain('**修正后的结论。**');
   } finally { await publisher.stop(); await h.catalog.flush(); await h.sessions.flush(); }
 });
 

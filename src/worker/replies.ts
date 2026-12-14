@@ -9,7 +9,7 @@ import type { ActiveRuns, RunHandle } from '../bot/active-runs';
 import { writeFileAtomic } from '../platform/atomic-write';
 import { initialState, reduce, startRunRuntime, updateRunRuntime } from '../card/run-state';
 import { restoreMessageBoundaries } from '../card/message-boundaries';
-import { renderCard, type RunCardRenderOptions } from '../card/run-renderer';
+import { hasFoldedReplyPanel, renderCard, type RunCardRenderOptions } from '../card/run-renderer';
 import { renderText } from '../card/text-renderer';
 import { getMessageReplyMode, getShowToolCalls } from '../config/schema';
 import { log } from '../core/logger';
@@ -40,6 +40,7 @@ interface ReplyDelivery extends CompletionDelivery {
   textLayoutVersion?: number;
   auxiliaryPreviousReply?: boolean;
   replyFolded?: boolean;
+  foldedPanel?: true;
   replyCompleted?: boolean;
   foldTrigger?: boolean;
   foldPredecessor?: string;
@@ -225,9 +226,9 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
     const repairTextLayout = deps.adapter.id === 'codex' && previousDelivery?.finished &&
       !!previousDelivery.messageId &&
       previousDelivery.textLayoutVersion !== 2 && job.createdAt >= Date.now() - 24 * 60 * 60_000;
-    const forceRefresh = refreshKeys.has(ledgerKey) || queueChanged || layoutChanged || !!repairTextLayout;
+    const forceRefresh = refreshKeys.has(ledgerKey) || queueChanged || !!repairTextLayout;
     if (previousDelivery?.nativeRecovery && !nativeTurn) return;
-    if (previousDelivery?.finished && !repairControls && !nativeTurn && !forceRefresh) return;
+    if (previousDelivery?.finished && !repairControls && !nativeTurn && !forceRefresh && !layoutChanged) return;
     const snapshot = await deps.adapter.client.snapshot(job.id);
     const init = snapshot.events.find(row => row.event.type === 'system' && (row.event.sessionId || row.event.threadId))?.event;
     const deliveryNativeId = init?.type === 'system' ? init.sessionId ?? init.threadId ?? binding.nativeId : binding.nativeId;
@@ -258,6 +259,7 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
     if (deps.controls.auxiliaryApprovals) state = await deps.controls.auxiliaryApprovals.review(source.scope, job.id, source.replyTo, state);
     const lastEvent = snapshot.events.at(-1)?.seq ?? 0;
     const finished = nativeTurn ? nativeTurn.state.terminal !== 'running' : !isJobActive(snapshot.job);
+    if (previousDelivery?.foldedPanel && state.terminal === 'running') return;
     if (previousDelivery?.pausedAt !== undefined) {
       if (!finished) return;
       // Approval cards and native-run bookkeeping do not resend the paused reply.
@@ -294,13 +296,13 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
       target.replyTo = delivery.inputMessageId;
     }
     if (delivery.mode === 'text' && !finished) return;
-    if (!forceRefresh && delivery.lastEvent === lastEvent && (!nativeTurn || delivery.nativeRecovery?.signature === nativeSignature) &&
+    if (!forceRefresh && !layoutChanged && delivery.lastEvent === lastEvent && (!nativeTurn || delivery.nativeRecovery?.signature === nativeSignature) &&
       delivery.finished === finished && Date.now() - delivery.pushedAt < 15_000) return;
     if (deps.controls.auxiliary?.isAuxiliary(target.scope)) await deps.controls.auxiliary.trackRun(target.scope, job.id, target.replyTo, !finished, target.operatorOpenId);
     const options = deps.renderOptions?.(mirror ? { ...job, options: { ...job.options, delivery: target } } : job);
     // Completed personal cards retain the same group controls as Codex. Active stops stay bound to their job token.
-    const collapseReply = finished && (layoutChanged || delivery.replyFolded === true);
-    const card = renderCard(state, { ...options, collapseReply,
+    const collapseReply = finished && (layoutChanged || delivery.replyFolded === true || delivery.foldedPanel === true);
+    const card = renderCard(state, { ...options, collapseReply: delivery.foldedPanel ? 'always' : collapseReply,
       ...(auxiliary ? { auxiliary: true, auxiliaryPreviousReply: delivery.auxiliaryPreviousReply } : {}),
       queuedMessages, showStopButton: true, ...(finished || mirror || nativeTurn ? { signCallback: undefined } : {}) });
     // CardKit updates own the stream window across reconnects; avoid its 10-minute streaming timeout.
@@ -339,10 +341,12 @@ export async function startWorkerReplies(deps: WorkerRepliesDeps) {
     }
     if (finished && delivery.messageId) {
       const completedNow = !(delivery.replyCompleted || delivery.finished);
-      const foldChanged = delivery.mode === 'card' && delivery.replyFolded !== collapseReply;
+      const panelPublished = delivery.mode === 'card' && hasFoldedReplyPanel(card);
+      const foldChanged = delivery.mode === 'card' && (delivery.replyFolded !== collapseReply || panelPublished && !delivery.foldedPanel);
       if (completedNow) delivery.foldTrigger = true;
       delivery.replyCompleted = true;
-      if (delivery.mode === 'card') delivery.replyFolded = collapseReply;
+      if (delivery.mode === 'card') delivery.replyFolded = collapseReply || panelPublished;
+      if (panelPublished) delivery.foldedPanel = true;
       delete delivery.foldPending;
       if (deliveryNativeId) {
         delivery.foldNativeId = deliveryNativeId;

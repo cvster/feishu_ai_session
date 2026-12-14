@@ -44,7 +44,8 @@ it('keeps fenced code readable across cards and splits nested auxiliary details 
   expect(json.match(/"cmd":"refresh"/g)).toHaveLength(1);
 });
 it('folds a completed multipart reply in place without allocating another Feishu message', async () => {
-  const full = '详细说明与操作记录'.repeat(1000) + '\n\n全部完成。';
+  const preview = '**' + '😀'.repeat(149) + '…**';
+  const full = '详细说明与操作记录'.repeat(1000) + '\n\n**' + '😀'.repeat(200) + '**';
   const state = reduce(reduce(initialState, { type: 'text', delta: full }), { type: 'done', terminationReason: 'normal' });
   const send = vi.fn(async () => ({ code: 0, data: { message_id: `message-${send.mock.calls.length}` } }));
   const createCard = vi.fn(async () => ({ cardId: `card-${createCard.mock.calls.length}` }));
@@ -61,8 +62,9 @@ it('folds a completed multipart reply in place without allocating another Feishu
   expect(createCard).toHaveBeenCalledTimes(parts);
   const updates = updateCardById.mock.calls.map(([, card]) => card);
   expect(updates).toHaveLength(parts);
+  expect((updates[0] as {body:{elements:unknown[]}}).body.elements[0]).toMatchObject({ tag: 'markdown', content: preview });
   for (const part of updates) {
-    expect(cardBytes(part)).toBeLessThanOrEqual(27_000);
+    expect(cardBytes(part)).toBeLessThanOrEqual(28_000);
     expect(JSON.stringify(part)).toContain('"expanded":false');
   }
   const text = updates.flatMap(part => {

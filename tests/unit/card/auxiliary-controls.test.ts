@@ -41,21 +41,18 @@ it('keeps short commentary and final output inline while excluding thinking and 
   expect(body(state, false)[0]).toMatchObject({ tag: 'markdown', content: 'Earlier progress update' });
 });
 it('shows a bounded Unicode-safe preview while retaining a long Markdown answer verbatim in details', () => {
-  const full = '**结论：**' + '😀'.repeat(1100) + '\n\n详细说明\n```ts\nconst value = 1;\n```';
+  const full = '详细说明'.repeat(300) + '\n\n**' + '😀'.repeat(170) + '**\n\n```ts\n// **不是结论**\n```';
   const state = reduce(initialState, { type: 'text', delta: full });
   const elements = body(state, true, true);
   expect(body(state).some(e => e.tag === 'collapsible_panel')).toBe(false);
-  expect(elements[0]).toMatchObject({ tag: 'div', text: { lines: 5 } });
-  const preview = elements[0]!.text!.content;
-  expect(Array.from(preview).length).toBeLessThanOrEqual(200);
-  expect(preview).not.toMatch(/[\uD800-\uDBFF]$/);
+  expect(elements[0]).toMatchObject({ tag: 'markdown', content: '**' + '😀'.repeat(149) + '…**' });
   expect(elements.find(e => e.tag === 'collapsible_panel')).toMatchObject({
     expanded: false, elements: [{ tag: 'markdown', content: full }],
   });
   expect(body(state, false)[0]).toMatchObject({ tag: 'markdown', content: full });
 });
-it('keeps the latest answer complete and older output of at most 1000 Unicode characters inline regardless of lines or code', () => {
-  for (const content of ['```ts\n' + 'const ok = true;\n'.repeat(20) + '```', '一\n二\n三\n四\n五\n六', '😀'.repeat(1000)]) {
+it('keeps the latest answer complete and concise older replies inline', () => {
+  for (const content of ['```ts\n' + 'const ok = true;\n'.repeat(10) + '```', '一\n二\n三\n四\n五\n六', '😀'.repeat(1000)]) {
     const state = reduce(initialState, { type: 'text', delta: content });
     for (const previous of [true, false]) {
       const elements = body(state, true, previous);
@@ -66,6 +63,35 @@ it('keeps the latest answer complete and older output of at most 1000 Unicode ch
   const state = reduce(initialState, { type: 'text', delta: '😀'.repeat(1001) });
   expect(body(state).some(e => e.tag === 'collapsible_panel')).toBe(false);
   expect(body(state, true, true).some(e => e.tag === 'collapsible_panel')).toBe(true);
+});
+it('folds a tall previous reply and uses the last paragraph when no standalone bold text exists', () => {
+  const details = Array.from({ length: 10 }, () => '详细说明'.repeat(10)).join('\n');
+  const full = details + '\n\n最后一段包含一个 **重点**。';
+  const state = reduce(reduce(initialState, { type: 'text', delta: full }), { type: 'done', terminationReason: 'normal' });
+  expect(body(state, true, true)[0]).toMatchObject({ tag: 'markdown', content: '最后一段包含一个 重点。' });
+  expect(body(state, true, true)[1]).toMatchObject({ tag: 'collapsible_panel', expanded: false });
+  expect(body(state)[0]).toMatchObject({ tag: 'markdown', content: full });
+  const tenLines = reduce(initialState, { type: 'text', delta: details });
+  expect(body(tenLines, true, true)[0]).toMatchObject({ tag: 'markdown', content: details });
+});
+it.each([299, 300])('keeps the short-reply minimum for many-line text at %i characters', length => {
+  const firstLines = Array.from({ length: 10 }, () => '字'.repeat(20)).join('\n') + '\n';
+  const state = reduce(initialState, { type: 'text', delta: firstLines + '字'.repeat(length - firstLines.length) });
+  expect(body(state, true, true).some(element => element.tag === 'collapsible_panel')).toBe(length === 300);
+});
+it('picks the last standalone bold list item and ignores quoted and fenced text', () => {
+  const full = '过程'.repeat(600) + '\n\n- **先前结论**\n- **最终结论**\n\n> **引用**\n\n```\n**代码**\n```';
+  const state = reduce(initialState, { type: 'text', delta: full });
+  expect(body(state, true, true)[0]).toMatchObject({ tag: 'markdown', content: '**最终结论**' });
+});
+it('keeps a previously folded card closed when the rendered reply becomes shorter', () => {
+  const content = '**最终结论。**';
+  const state = reduce(reduce(initialState, { type: 'text', delta: content }), { type: 'done', terminationReason: 'normal' });
+  const card = renderCard(state, { collapseReply: 'always' });
+  expect(card).toMatchObject({ body: { elements: [
+    { tag: 'markdown', content },
+    { tag: 'collapsible_panel', expanded: false },
+  ] } });
 });
 it('does not add an empty details panel to a concise answer or a thinking-only update', () => {
   expect(body(reduce(initialState, { type: 'text', delta: '已完成。' })).some(e => e.tag === 'collapsible_panel')).toBe(false);

@@ -1,4 +1,5 @@
 import { queueFooter } from './queue-footer';
+import { foldedAnswerPreview } from './final-answer';
 import type { QueuedMessage } from '../bot/message-queue';
 import type { FooterStatus, RunState } from './run-state';
 import { renderColoredRunStatus } from './run-status-render';
@@ -8,7 +9,7 @@ import { runProgress } from './run-progress';
 
 export interface RunCardRenderOptions extends RunControlIcons {
   queuedMessages?: QueuedMessage[];
-  collapseReply?: boolean;
+  collapseReply?: boolean | 'always';
   /** A newer reply is already visible in the same shared group. */
   auxiliaryPreviousReply?: boolean;
   signCallback?: (action: string) => string;
@@ -21,8 +22,8 @@ export interface RunCardRenderOptions extends RunControlIcons {
 export function renderCard(state: RunState, options: RunCardRenderOptions = {}): object {
   // Reasoning and tool details are never included in the serialized card.
   const textBlocks = state.blocks.filter(block => block.kind === 'text');
-  const collapseReply = options.collapseReply && state.terminal !== 'running';
-  const elements = replyContent(textBlocks, !!collapseReply, !!options.auxiliary && options.auxiliaryPreviousReply === true);
+  const collapseReply = state.terminal !== 'running' && options.collapseReply;
+  const elements = replyContent(textBlocks, collapseReply, !!options.auxiliary && options.auxiliaryPreviousReply === true);
   const contentEnd = elements.length;
   const progress = runProgress(state);
   elements.push(...progress.map(noteMd));
@@ -60,36 +61,28 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
   };
 }
 
-function replyContent(blocks: Array<{ kind: 'text'; content: string }>, collapseReply: boolean, legacySharedFold: boolean): object[] {
+export function hasFoldedReplyPanel(card: object): boolean {
+  return (card as { body: { elements: { tag?: string }[] } }).body.elements.some(element => element.tag === 'collapsible_panel');
+}
+
+function replyContent(blocks: Array<{ kind: 'text'; content: string }>, collapseReply: RunCardRenderOptions['collapseReply'], legacySharedFold: boolean): object[] {
   const visible = blocks.filter(block => block.content.trim());
-  const fold = (collapseReply || legacySharedFold) &&
-    Array.from(visible.map(block => block.content.trim()).join('\n\n')).length > 1000;
-  if (!fold) return visible.map(block => markdown(block.content));
-  const answer = visible.at(-1)?.content.trim();
-  return [
-    ...(answer ? [{ tag: 'div', text: { tag: 'plain_text', content: auxiliaryPreview(answer), lines: 5 } }] : []),
-    auxiliaryDetails(visible.map(block => markdown(block.content))),
-  ];
+  const elements = visible.map(block => markdown(block.content));
+  if (!visible.length || (!collapseReply && !legacySharedFold)) return elements;
+  const content = visible.map(block => block.content.trim()).join('\n\n');
+  const length = Array.from(content).length;
+  if (collapseReply !== 'always' && length <= 1000 &&
+      !(length >= 300 && content.split('\n').filter(line => line.trim()).length > 10)) return elements;
+  return [markdown(foldedAnswerPreview(content)), auxiliaryDetails(elements)];
 }
 
 function auxiliaryDetails(elements: object[]): object {
   return {
     tag: 'collapsible_panel', expanded: false,
-    header: panelHeader('查看详细说明（点击展开 / 收起）'),
+    header: panelHeader('展开全文'),
     border: { color: 'grey', corner_radius: '5px' },
     vertical_spacing: '8px', padding: '8px', elements,
   };
-}
-
-function auxiliaryPreview(content: string): string {
-  // Keep fenced code and incomplete Markdown out of the compact plain-text preview.
-  const opening = content.split(/```|~~~/, 1)[0]!.split(/\n\s*\n/, 1)[0]!.split('\n').slice(0, 5).join('\n')
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/^(?:#{1,6}\s+|>\s?)/gm, '').replace(/\*\*|__|~~|`/g, '').trim();
-  if (!opening) return '回复包含代码或详细内容，请展开查看。';
-  const chars = Array.from(opening);
-  return chars.length > 200 ? `${chars.slice(0, 199).join('').trimEnd()}…` : opening;
 }
 
 function panelHeader(titleMd: string): object {

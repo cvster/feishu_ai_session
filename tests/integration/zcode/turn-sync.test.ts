@@ -92,10 +92,12 @@ it.each([false, true])('folds the previous desktop reply only when long after th
   expect(deliveryBeforeMention).toMatchObject({ terminalCard: true, foldPredecessor: 'om_2' });
   expect(card('card-1').includes('collapsible_panel')).toBe(long);
   expect(card('card-2')).not.toContain('collapsible_panel');
+  h.snapshot.messages.find(message => message.info.messageId === 'a-first')!.parts[0].text = '**修正后的结论。**';
   await sync.stop();
   const restarted = await h.start();
   expect(await restarted.refreshMessage('oc_personal', 'om_2')).toBe(true);
   expect(card('card-1').includes('collapsible_panel')).toBe(long);
+  expect(card('card-1')).toContain('**修正后的结论。**');
   expect(h.channel.createCard).toHaveBeenCalledTimes(2);
 });
 

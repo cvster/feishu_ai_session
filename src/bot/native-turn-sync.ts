@@ -5,7 +5,7 @@ import type { LarkChannel } from '@larksuite/channel';
 import type { Controls } from '../commands';
 import type { SessionCatalog } from '../session/catalog';
 import type { NativeConversationReader, NativeConversationTurn } from '../agent/native-conversation';
-import { renderCard } from '../card/run-renderer';
+import { hasFoldedReplyPanel, renderCard } from '../card/run-renderer';
 import { renderText } from '../card/text-renderer';
 import { restoreMessageBoundaries } from '../card/message-boundaries';
 import { getMessageReplyMode, getShowToolCalls } from '../config/schema';
@@ -31,6 +31,7 @@ interface Delivery extends CompletionDelivery {
   cardExpired?: boolean;
   terminalCard?: boolean;
   replyFolded?: boolean;
+  foldedPanel?: true;
   foldPending?: boolean;
   foldPredecessor?: string;
   foldTrigger?: boolean;
@@ -147,6 +148,7 @@ export async function startNativeTurnSync(deps: NativeTurnSyncDeps) {
     const hash = digest(JSON.stringify(queuedMessages.length ? [content, queuedMessages] : content));
     const first = !delivery.hash;
     const terminal = view.terminal !== 'running';
+    if (delivery.foldedPanel && !terminal) return false;
     const cardMessageId = delivery.cardId ? delivery.messageId : undefined;
     // A matching legacy hash or a completion attempt proves the card was published.
     // Restore it as a predecessor without treating it as a new completion.
@@ -155,7 +157,7 @@ export async function startNativeTurnSync(deps: NativeTurnSyncDeps) {
     }
     if (terminal) observeTerminalCard(foldingKey, delivery);
     const collapseReply = terminal && !!cardMessageId &&
-      (delivery.replyFolded === true || delivery.foldPending === true || replyFolding.shouldFold(foldingKey, cardMessageId));
+      (delivery.foldedPanel === true || delivery.replyFolded === true || delivery.foldPending === true || replyFolding.shouldFold(foldingKey, cardMessageId));
     const foldPending = collapseReply && !delivery.replyFolded;
     // Existing completed ledgers/replayed history must not produce a burst of
     // mentions when a render preference or bridge version changes.
@@ -163,7 +165,7 @@ export async function startNativeTurnSync(deps: NativeTurnSyncDeps) {
     const completion = () => notifyCompletion({ channel: deps.channel, target: { chatId: scope },
       ownerId: deps.controls.botOwnerId, key: `${toolId}-native:${deps.sourceId}:${scope}:${id}:${turn.id}`,
       delivery, save, active: () => active(scope, id) && !stopped, now: now() });
-    if (terminal && delivery.completionSendingSince !== undefined) await completion();
+    if (terminal && !foldPending && !force && delivery.completionSendingSince !== undefined) await completion();
     if (!force && !foldPending && delivery.hash === hash && (terminal || now() - (delivery.pushedAt ?? 0) < 15_000)) return false;
     if (delivery.hash !== hash) delivery.lastActivityAt = now();
     view = { ...view, runtime: { startedAtMs: turn.createdAtMs, lastActivityAtMs: delivery.lastActivityAt ?? turn.createdAtMs,
@@ -172,7 +174,7 @@ export async function startNativeTurnSync(deps: NativeTurnSyncDeps) {
     if (mode === 'text' && !terminal) return false;
     if (mode === 'card' || delivery.cardId) {
       const card = renderCard(view, { ...deps.controls.runControlIcons, queuedMessages, supportsFork: true, nativeMirror: true,
-        showStopButton: !!deps.reader.stopTurn, collapseReply });
+        showStopButton: !!deps.reader.stopTurn, collapseReply: delivery.foldedPanel ? 'always' : collapseReply });
       (card as { config: { streaming_mode: boolean } }).config.streaming_mode = false;
       delivery.sendingSince ??= delivery.sendingAt; // Preserve the legacy ambiguous-send window.
       // Keep first delivery eligible across partial multipart sends and restarts.
@@ -190,13 +192,16 @@ export async function startNativeTurnSync(deps: NativeTurnSyncDeps) {
       }
       const completedNow = terminal && delivery.foldTrigger === undefined && !turn.bridge && !delivery.replay &&
         delivery.terminalCard === false;
+      const panelPublished = terminal && !delivery.foldedPanel && hasFoldedReplyPanel(card);
       if (terminal) {
         delivery.foldTrigger ??= completedNow;
         delivery.replyFolded = collapseReply;
+        if (panelPublished) delivery.foldedPanel = true;
         delete delivery.foldPending;
       }
       delivery.terminalCard = terminal;
       observeTerminalCard(foldingKey, delivery, completedNow);
+      if (foldPending || completedNow || panelPublished) await save();
     } else {
       const content = JSON.stringify({ zh_cn: { title: '', content: [[{ tag: 'md', text: renderText(view) || '正在执行…' }]] } });
       if (!delivery.messageId) delivery.messageId = await send(scope, id, turn, delivery, false, 'post', content);
