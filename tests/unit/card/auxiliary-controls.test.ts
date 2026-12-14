@@ -79,10 +79,17 @@ it.each([299, 300])('keeps the short-reply minimum for many-line text at %i char
   const state = reduce(initialState, { type: 'text', delta: firstLines + '字'.repeat(length - firstLines.length) });
   expect(body(state, true, true).some(element => element.tag === 'collapsible_panel')).toBe(length === 300);
 });
-it('picks the last standalone bold list item and ignores quoted and fenced text', () => {
-  const full = '过程'.repeat(600) + '\n\n- **先前结论**\n- **最终结论**\n\n> **引用**\n\n```\n**代码**\n```';
+it('shows the last three standalone bold paragraphs in order and ignores quoted and fenced text', () => {
+  const full = '过程'.repeat(600) + '\n\n**过早的结论**\n\n- **先前结论**\n- **最终结论**\n\n**下一步。**\n\n> **引用**\n\n```\n**代码**\n```';
   const state = reduce(initialState, { type: 'text', delta: full });
-  expect(body(state, true, true)[0]).toMatchObject({ tag: 'markdown', content: '**最终结论**' });
+  expect(body(state, true, true)[0]).toMatchObject({ tag: 'markdown', content: '**先前结论**\n\n**最终结论**\n\n**下一步。**' });
+});
+it('keeps adjacent standalone bold lines separate and gives each room within the shared limit', () => {
+  const full = ['说明'.repeat(600), '', '**第一段**', '**' + '😀'.repeat(200) + '**',
+    '正文里的 **提示**。', '**最后一段**'].join('\n');
+  const state = reduce(initialState, { type: 'text', delta: full });
+  expect(body(state, true, true)[0]).toMatchObject({ tag: 'markdown',
+    content: '**第一段**\n\n**' + '😀'.repeat(142) + '…**\n\n**最后一段**' });
 });
 it('keeps a previously folded card closed when the rendered reply becomes shorter', () => {
   const content = '**最终结论。**';

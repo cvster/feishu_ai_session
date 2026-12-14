@@ -23,15 +23,51 @@ export function boldFinalAnswer(content: string): string {
 }
 
 export function foldedAnswerPreview(content: string): string {
-  const paragraphs = proseBlocks(Lexer.lex(content)).reverse();
-  const conclusion = paragraphs.find(isBoldParagraph);
-  const text = inlineText(conclusion ?? paragraphs[0] ?? []).replace(/\s+/g, ' ').trim();
-  if (!text) return '展开查看完整回复';
-  const chars = Array.from(text);
-  const clipped = chars.length > 150 ? chars.slice(0, 149).join('').trimEnd() + '…' : text;
-  const escaped = clipped.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+  const paragraphs = proseBlocks(Lexer.lex(content));
+  const conclusions = paragraphs.flatMap(boldLines).map(previewText).filter(Boolean).slice(-3);
+  if (!conclusions.length) {
+    const fallback = previewText(paragraphs.at(-1) ?? []);
+    return fallback ? clipPreview(Array.from(fallback), 150) : '展开查看完整回复';
+  }
+
+  // Give shorter paragraphs their full text, then share the remaining budget.
+  const byLength = conclusions.map((text, index) => ({ chars: Array.from(text), index }))
+    .sort((a, b) => a.chars.length - b.chars.length);
+  const previews = [...conclusions];
+  let remaining = 150;
+  for (const [rank, { chars, index }] of byLength.entries()) {
+    const limit = Math.floor(remaining / (byLength.length - rank));
+    previews[index] = `**${clipPreview(chars, limit)}**`;
+    remaining -= Math.min(chars.length, limit);
+  }
+  return previews.join('\n\n');
+}
+
+function previewText(tokens: Token[]): string {
+  return inlineText(tokens).replace(/\s+/g, ' ').trim();
+}
+
+function clipPreview(chars: string[], limit: number): string {
+  const clipped = chars.length > limit ? chars.slice(0, limit - 1).join('').trimEnd() + '…' : chars.join('');
+  return clipped.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
     .replace(/[\\`*_~\[\]|#+.!-]/g, '\\$&');
-  return conclusion ? `**${escaped}**` : escaped;
+}
+
+function boldLines(tokens: Token[]): Token[][] {
+  const lines: Token[][] = [[]];
+  for (const token of tokens) {
+    if (token.type === 'br') {
+      lines.push([]);
+    } else if (token.type === 'text' && token.raw.includes('\n')) {
+      for (const [index, text] of token.raw.split(/\r?\n/).entries()) {
+        if (index) lines.push([]);
+        if (text) lines.at(-1)!.push({ type: 'text', raw: text, text });
+      }
+    } else {
+      lines.at(-1)!.push(token);
+    }
+  }
+  return lines.filter(isBoldParagraph);
 }
 
 function proseBlocks(tokens: Token[]): Token[][] {
