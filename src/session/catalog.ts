@@ -62,6 +62,8 @@ export interface SessionArchiveNotification {
   sourceId?: string;
   botAppId?: string;
   sendingAt?: number;
+  /** Records that auto-dissolution was enabled when this archive was confirmed. */
+  autoDissolve?: true;
 }
 
 /** A dissolved chat retains its last relationship until native archival is also confirmed. */
@@ -151,6 +153,7 @@ export class SessionCatalog {
   /** Native archives actually observed as archived; the only proof a route can reopen. */
   private nativeArchived = new Set<string>();
   private archiveNotifications = new Map<string, SessionArchiveNotification>();
+  private autoDissolveArchivedGroups?: () => boolean;
   private saving: Promise<void> = Promise.resolve();
   private persistenceError: unknown;
   private readonly path: string;
@@ -159,6 +162,10 @@ export class SessionCatalog {
 
   constructor(path = `${paths.sessionsFile}.catalog.json`) {
     this.path = path;
+  }
+
+  setAutoDissolveArchivedGroups(enabled: () => boolean): void {
+    this.autoDissolveArchivedGroups = enabled;
   }
 
   /** Runtime supplies group classification and the reverse native-session index. */
@@ -290,7 +297,10 @@ export class SessionCatalog {
   /** Explicit route re-selection clears only this entrance's archival marker. */
   reopenScope(scopeId: string): void {
     if (this.isChatDissolved(scopeId.split(':')[0]!)) throw new Error('飞书群已解散，不能重新绑定。');
-    if (this.archivedScopes.delete(scopeId)) this.schedulePersist();
+    if (this.archivedScopes.delete(scopeId)) {
+      for (const [id, notice] of this.archiveNotifications) if (notice.scopeId === scopeId) this.archiveNotifications.delete(id);
+      this.schedulePersist();
+    }
   }
 
   /** Why a route was closed; native archival records the native session ID. */
@@ -300,8 +310,7 @@ export class SessionCatalog {
   reopenScopeForNative(scopeId: string, nativeId: string): boolean {
     if (this.isChatDissolved(scopeId.split(':')[0]!)) return false;
     if (this.archivedScopes.get(scopeId) !== nativeId) return false;
-    this.archivedScopes.delete(scopeId);
-    this.schedulePersist();
+    this.reopenScope(scopeId);
     return true;
   }
 
@@ -406,7 +415,7 @@ export class SessionCatalog {
     }
     if (this.isScopeArchived(input.scopeId)) {
       if (!input.rebindArchivedScope) throw new Error('会话已归档，请手动绑定未归档的会话。');
-      this.archivedScopes.delete(input.scopeId);
+      this.reopenScope(input.scopeId);
     }
     const key = sessionCatalogKey(input);
     const existing = this.data.get(key);
@@ -477,6 +486,10 @@ export class SessionCatalog {
     return [...this.archiveNotifications.values()].map(n => ({ ...n }));
   }
 
+  hasArchiveNotification(id: string): boolean {
+    return this.archiveNotifications.has(id);
+  }
+
   startArchiveNotification(id: string, now = Date.now()): void {
     const notice = this.archiveNotifications.get(id);
     if (notice && notice.sendingAt === undefined) {
@@ -504,8 +517,8 @@ export class SessionCatalog {
     if (!nativeId || !/^oc_[A-Za-z0-9]+$/.test(entry.scopeId) ||
         [...this.archiveNotifications.values()].some(n => n.scopeId === entry.scopeId && n.agentId === entry.agentId &&
           n.nativeId === nativeId && n.sourceId === entry.sourceId)) return;
-    const notice = { id: randomUUID(), scopeId: entry.scopeId, agentId: entry.agentId, nativeId,
-      sourceId: entry.sourceId, botAppId: entry.botAppId };
+    const notice: SessionArchiveNotification = { id: randomUUID(), scopeId: entry.scopeId, agentId: entry.agentId, nativeId,
+      sourceId: entry.sourceId, botAppId: entry.botAppId, ...(this.autoDissolveArchivedGroups?.() ? { autoDissolve: true } : {}) };
     this.archiveNotifications.set(notice.id, notice);
   }
 

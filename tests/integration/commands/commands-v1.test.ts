@@ -655,6 +655,29 @@ describe('Bridge command contracts', () => {
     } finally { await notifications.stop(); await bindings.flush(); }
   });
 
+  it.each(['archive', 'archive-dissolve'])('dissolves a workgroup once with auto-dissolve enabled and /finish %s', async action => {
+    const h = await createHarness(), bindings = await personalTools(h);
+    h.controls.profileConfig.preferences.autoDissolveArchivedGroups = true;
+    const identity: SessionCatalogIdentity = { scopeId: 'oc_group', agentId: 'codex', cwdRealpath: h.tmp.workspace, policyFingerprint: 'finish' };
+    h.sessionCatalog.upsertActive({ ...identity, threadId: 'native-one', sourceId: 'home', botAppId: 'app-id' });
+    const notifications = startSessionArchiveNotifications({ channel: h.channel as unknown as CommandContext['channel'],
+      controls: h.controls, catalog: h.sessionCatalog, intervalMs: 60_000,
+      cleanDissolvedGroup: async chatId => { h.sessionCatalog.markChatDissolved(chatId, []); } });
+    h.controls.sessionArchiveNotifications = notifications;
+    try {
+      await h.run('/finish', { chatId: 'oc_group', chatMode: 'group' });
+      const card = (lastContent(h.channel) as any).card;
+      expect(card.body.elements.filter((e: any) => e.tag === 'button')).toMatchObject([
+        { text: { content: '归档并解散群' }, behaviors: [{ value: { cmd: 'finish.archive' } }] },
+      ]);
+      await h.run(`/finish ${action}`, { chatId: 'oc_group', chatMode: 'group', sessionCatalogIdentity: identity });
+      await notifications.flush();
+      expect(h.sessionCatalog.isChatDissolved('oc_group')).toBe(true);
+      expect(h.channel.rawClient.requests.filter(r => r.method === 'im.v1.chat.delete')).toHaveLength(1);
+      expect(h.channel.rawClient.requests.filter(r => r.method === 'im.v1.message.create')).toHaveLength(0);
+    } finally { await notifications.stop(); await bindings.flush(); }
+  });
+
   it('persists group archival before the first session and cancels only that group queued input', async () => {
     const h = await createHarness(); h.controls.profileConfig.agentKind = 'codex';
     const queue = new PendingQueue(60_000, async () => {});

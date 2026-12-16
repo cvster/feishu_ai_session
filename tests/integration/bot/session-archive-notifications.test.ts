@@ -4,8 +4,10 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { LarkChannel } from '@larksuite/channel';
 import type { Controls } from '../../../src/commands';
 import { startSessionArchiveNotifications } from '../../../src/bot/session-archive-notifications';
+import { cleanDissolvedChat } from '../../../src/bot/group-cleanup';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
 import { SessionCatalog } from '../../../src/session/catalog';
+import { SessionStore } from '../../../src/session/store';
 import { ToolBindingStore } from '../../../src/tools/bindings';
 import { ToolRegistry } from '../../../src/tools/types';
 import { syncAaSessionGroupsOnce } from '../../../src/bot/aa-session-groups';
@@ -28,6 +30,10 @@ async function fixture(toolId: 'codex' | 'claude' | 'kilo' | 'zcode' | 'dsh' = '
     accounts: { app: { id: 'bot', secret: 'test', tenant: 'feishu' } } });
   const controls = { profileConfig: profile, toolBindings: bindings, botOwnerId: 'ou_owner' } as Controls;
   const channel = createFakeChannel();
+  const deletion = vi.spyOn(channel.rawClient.im.v1.chat, 'delete');
+  const sessions = new SessionStore(join(tmp.profile, 'sessions.json'));
+  const workspaces = new WorkspaceStore(join(tmp.profile, 'workspaces.json'));
+  const cancelPending = vi.fn(async (_scope: string) => {});
   const originalCreate = channel.rawClient.im.v1.message.create;
   const create = vi.spyOn(channel.rawClient.im.v1.message, 'create');
   const add = (scopeId: string, nativeId = 'native', overrides: { sourceId?: string; botAppId?: string; shared?: boolean } = {}) => {
@@ -39,12 +45,14 @@ async function fixture(toolId: 'codex' | 'claude' | 'kilo' | 'zcode' | 'dsh' = '
   };
   let clock = 1000;
   const start = () => {
+    const deps = { channel: channel as unknown as LarkChannel, controls, catalog, sessions, workspaces, cancelPending };
     const handle = startSessionArchiveNotifications({ channel: channel as unknown as LarkChannel, controls, catalog,
+      cleanDissolvedGroup: chatId => cleanDissolvedChat(deps, chatId),
       intervalMs: 60_000, now: () => clock });
     cleanup.push(() => handle.stop()); return handle;
   };
   const archive = () => toolId === 'codex' ? catalog.archiveCodexThread('native') : catalog.archiveNativeSession(toolId, 'native', 'source', true);
-  return { tmp, controls, bindings, channel, create, originalCreate, add, archive, start, path, get catalog() { return catalog; },
+  return { tmp, controls, bindings, channel, create, originalCreate, deletion, cancelPending, add, archive, start, path, get catalog() { return catalog; },
     advance: (value: number) => { clock = value; },
     reload: async () => { await catalog.flush(); catalog = new SessionCatalog(path); await catalog.load(); } };
 }
@@ -64,6 +72,7 @@ it('persists an archive before notifying its current personal group, then stays 
   });
   const first = h.start(); await first.flush();
   expect(h.create).toHaveBeenCalledOnce();
+  expect(h.deletion).not.toHaveBeenCalled();
   expect(h.create.mock.calls[0]![0]).toMatchObject({ params: { receive_id_type: 'chat_id' },
     data: { receive_id: 'oc_personal', msg_type: 'interactive' } });
   const content = JSON.parse((h.create.mock.calls[0]![0] as any).data.content);
@@ -73,6 +82,49 @@ it('persists an archive before notifying its current personal group, then stays 
   h.archive(); await first.flush(); expect(h.create).toHaveBeenCalledOnce();
   await first.stop(); await h.reload(); h.archive(); await h.start().flush(); expect(h.create).toHaveBeenCalledOnce();
   expect(h.catalog.pendingArchiveNotifications()).toEqual([]);
+});
+
+it('automatically dissolves only the newly archived personal group and cleans its routes', async () => {
+  const h = await fixture();
+  h.controls.profileConfig.preferences.autoDissolveArchivedGroups = true;
+  const handle = h.start(); await handle.flush();
+  h.add('oc_personal'); h.add('oc_shared', 'native', { shared: true });
+  h.add('oc_foreign', 'foreign', { botAppId: 'other-bot' });
+  h.archive(); h.catalog.archiveNativeSession('codex', 'foreign', 'source', true);
+  await handle.flush(); await handle.flush();
+  expect(h.deletion.mock.calls).toEqual([[{ path: { chat_id: 'oc_personal' } }]]);
+  expect(h.cancelPending.mock.calls).toEqual([['oc_personal']]);
+  expect(h.catalog.isChatDissolved('oc_personal')).toBe(true);
+  expect(h.catalog.isAutoGroupSuppressed('codex', 'source', 'native')).toBe(true);
+  expect(h.bindings.get('oc_personal')).toBeUndefined();
+  expect(h.bindings.get('oc_shared')).toBeDefined();
+  expect(h.bindings.get('oc_foreign')).toBeDefined();
+  expect(h.create).not.toHaveBeenCalled();
+});
+
+it('retains pending archive notices created before enabling automatic dissolution', async () => {
+  const h = await fixture(); h.add('oc_personal'); h.archive(); await h.reload();
+  h.controls.profileConfig.preferences.autoDissolveArchivedGroups = true;
+  await h.start().flush();
+  expect(h.deletion).not.toHaveBeenCalled();
+  expect(h.create).toHaveBeenCalledOnce();
+});
+
+it('resumes a new auto-dissolution after restart and offers manual retry on Feishu refusal', async () => {
+  const h = await fixture();
+  h.controls.profileConfig.preferences.autoDissolveArchivedGroups = true;
+  const before = h.start(); await before.stop();
+  h.add('oc_personal'); h.archive(); await h.reload();
+  h.deletion.mockResolvedValueOnce({ code: 232017 });
+  const after = h.start(); await after.flush(); await after.flush();
+  expect(h.deletion).toHaveBeenCalledOnce();
+  expect(h.catalog.isScopeArchived('oc_personal')).toBe(true);
+  expect(h.catalog.isChatDissolved('oc_personal')).toBe(false);
+  expect(h.bindings.get('oc_personal')).toBeDefined();
+  expect(h.create).toHaveBeenCalledOnce();
+  const card = JSON.parse((h.create.mock.calls[0]![0] as { data: { content: string } }).data.content);
+  expect(card.body.elements[0].content).toContain('群尚未解散');
+  expect(card.body.elements[1].text.content).toBe('解散群');
 });
 
 it('still sends the archive notice when the owner identity is unavailable', async () => {

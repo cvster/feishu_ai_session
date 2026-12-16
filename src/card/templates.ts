@@ -252,9 +252,10 @@ export function newSessionConfirmationCard(agentKind: ToolId = 'codex'): object 
 
 /** Destructive confirmation shown before archiving the session and dissolving the group. */
 export function finishTaskConfirmationCard(agentKind: ToolId = 'codex', options: {
-  title?: string; archiveCmd?: string; dissolveCmd?: string; token?: string; archiveEffect?: 'delete';
+  title?: string; archiveCmd?: string; dissolveCmd?: string; token?: string; archiveEffect?: 'delete'; autoDissolve?: boolean;
 } = {}): object {
   const toolName = toolDefinition(agentKind).label;
+  const archiveCmd = options.archiveCmd ?? 'finish.archive';
   return {
     schema: '2.0',
     config: { summary: { content: options.title ?? `归档 ${toolName} 工作群` } },
@@ -262,23 +263,27 @@ export function finishTaskConfirmationCard(agentKind: ToolId = 'codex', options:
       elements: [
         {
           tag: 'markdown',
-          content: options.archiveEffect === 'delete' ?
+          content: options.autoDissolve ?
+            (options.archiveEffect === 'delete' ? '归档会删除 Pi 原生会话及全部历史。' : '归档保留原生会话历史。') +
+            '归档成功后，本群会自动解散，群聊解散后无法恢复。' :
+            options.archiveEffect === 'delete' ?
             `归档会删除 ${toolName} 原生会话及全部历史，Pi /resume 中也将不再显示。本群后续消息不再响应，群保留。\n\n` +
             '删除优先移入系统回收站；回收站工具不可用时直接删除。“归档并解散群”还会解散本群。此操作不能通过桥接恢复。' :
             `归档后停止当前 ${toolName} 会话，本群后续消息不再响应，保留群和会话历史。\n\n` +
             '“归档并解散群”还会解散本群，保留原生会话历史。群聊解散后无法恢复。',
         },
-        {
+        ...(!options.autoDissolve ? [{
           tag: 'button',
           text: { tag: 'plain_text', content: '归档' },
           type: 'danger',
-          behaviors: [{ type: 'callback', value: { cmd: options.archiveCmd ?? 'finish.archive', ...(options.token ? { arg: options.token } : {}) } }],
-        },
+          behaviors: [{ type: 'callback', value: { cmd: archiveCmd, ...(options.token ? { arg: options.token } : {}) } }],
+        }] : []),
         {
           tag: 'button',
           text: { tag: 'plain_text', content: '归档并解散群' },
           type: 'danger',
-          behaviors: [{ type: 'callback', value: { cmd: options.dissolveCmd ?? 'finish.archive-dissolve', ...(options.token ? { arg: options.token } : {}) } }],
+          behaviors: [{ type: 'callback', value: { cmd: options.autoDissolve ? archiveCmd : options.dissolveCmd ?? 'finish.archive-dissolve',
+            ...(options.token ? { arg: options.token } : {}) } }],
         },
       ],
     },

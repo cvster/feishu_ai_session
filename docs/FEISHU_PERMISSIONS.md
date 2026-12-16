@@ -301,7 +301,7 @@
 
 当前应用的 `im:chat.members:write_only` 仅返回用户身份，机器人群管理还具有较宽的 `im:chat` 应用权限。其他应用应按对应接口核对 bot 身份支持的替代权限，不能将用户 scope 当成机器人授权。
 
-群管理权限不能代替群内角色校验，不能管理旧机器人或他人创建的任意群。本版“归档”保留群，“归档并解散群”还需要 `im:chat:delete`。新群由机器人担任群主；旧群能否解散仍受实际群主 / 管理权限限制。见 [群成员列表](https://open.feishu.cn/document/server-docs/group/chat-member/get)。
+群管理权限不能代替群内角色校验，不能管理旧机器人或他人创建的任意群。默认“归档”保留群。“归档并解散群”和启用归档后自动解散都需要 `im:chat:delete`。新群由机器人担任群主；旧群能否解散仍受实际群主 / 管理权限限制。见 [群成员列表](https://open.feishu.cn/document/server-docs/group/chat-member/get)。
 
 ### 所有者的消息免打扰（用户身份）
 

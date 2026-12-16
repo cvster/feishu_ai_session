@@ -675,7 +675,14 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   } : undefined;
   const groupCleanup = feishuConnected && groupCleanupDeps ? createGroupCleanup(groupCleanupDeps) : undefined;
   await groupCleanup?.start();
-  const archiveNotifications = feishuConnected && sessionCatalog ? startSessionArchiveNotifications({ channel, controls, catalog: sessionCatalog }) : undefined;
+  const archiveNotifications = feishuConnected && groupCleanupDeps ? startSessionArchiveNotifications({
+    channel, controls, catalog: groupCleanupDeps.catalog,
+    cleanDissolvedGroup: async chatId => {
+      await cleanDissolvedChat(groupCleanupDeps, chatId);
+      groupCleanupDeps.catalog.unlinkChat(chatId);
+      await groupCleanupDeps.catalog.flush();
+    },
+  }) : undefined;
   controls.sessionArchiveNotifications = archiveNotifications;
   if (feishuConnected) await controls.auxiliary?.recover().catch(error => log.warn('auxiliary', 'recovery-failed', { error: String(error) }));
   controls.messageQueue = createMessageQueue(controls, pending, sessionCatalog);

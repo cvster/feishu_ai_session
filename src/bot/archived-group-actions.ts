@@ -30,6 +30,22 @@ export function archivedGroupToken(controls: Controls, catalog: SessionCatalog, 
     row.key, row.boundAt ?? row.updatedAt])).digest('hex');
 }
 
+export async function dissolveArchivedPersonalGroup(
+  input: { channel: LarkChannel; controls: Controls; chatId: string; clean(chatId: string): Promise<void> },
+  valid: () => boolean,
+): Promise<boolean> {
+  const { channel, controls, chatId, clean } = input;
+  const bindings = controls.toolBindings, binding = bindings?.get(chatId);
+  if (!bindings || !binding?.nativeId) return false;
+  return bindings.withPersonalBinding({ toolId: binding.toolId, sourceId: binding.sourceId, nativeId: binding.nativeId }, async () => {
+    if (!valid()) return false;
+    await dissolveChat(channel, chatId);
+    try { await clean(chatId); }
+    catch (error) { log.fail('session', error, { step: 'archive-notice-dissolved-group-cleanup', chatId }); }
+    return true;
+  });
+}
+
 export async function handleArchivedGroupAction(input: {
   channel: LarkChannel; controls: Controls; catalog: SessionCatalog; sessions: SessionStore; workspaces: WorkspaceStore;
   chatId: string; operatorId: string; value: { cmd: string; arg?: unknown }; cancelPending(scope: string): Promise<void>;
@@ -48,13 +64,6 @@ export async function handleArchivedGroupAction(input: {
   // The notice only exists because the session is already archived, so one click dissolves:
   // asking again on a second card is a redundant step. `archive-group.dissolve` stays accepted
   // so confirmation cards sent before this change still dissolve the group they were made for.
-  const binding = controls.toolBindings!.get(chatId)!;
-  await controls.toolBindings!.withPersonalBinding({ toolId: binding.toolId, sourceId: binding.sourceId, nativeId: binding.nativeId! }, async () => {
-    // Concurrent/replayed clicks and old confirmation cards must never delete another binding.
-    if (!valid()) return;
-    try { await dissolveChat(channel, chatId); }
-    catch (error) { await channel.send(chatId, { text: `会话已归档，解散群失败：${describeChatDeletionError(error)}` }); return; }
-    try { await cleanDissolvedChat({ ...input, catalog }, chatId); }
-    catch (error) { log.fail('session', error, { step: 'archive-notice-dissolved-group-cleanup', chatId }); }
-  });
+  try { await dissolveArchivedPersonalGroup({ channel, controls, chatId, clean: id => cleanDissolvedChat(input, id) }, valid); }
+  catch (error) { await channel.send(chatId, { text: `会话已归档，解散群失败：${describeChatDeletionError(error)}` }); }
 }

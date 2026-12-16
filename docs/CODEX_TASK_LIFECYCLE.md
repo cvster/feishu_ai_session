@@ -117,13 +117,21 @@ so reopening never bypasses a tightened policy. The first sync after reopening
 may add the most recent native turns to the group as a manual recovery would;
 nothing is replayed to the agent.
 
-Archive confirmation offers two red buttons in Feishu and Web. **归档** keeps
+By default, archive confirmation offers two red buttons in Feishu and Web. **归档** keeps
 its group and history; **归档并解散群** archives first, then dissolves the group
 and immediately applies the cleanup below. Only the owner or an administrator
 can choose dissolution. A native archive failure prevents deletion; a deletion
 failure leaves the session archived and retains its group routes. New groups
 are created using bot identity without a human `owner_id`, making that bot the
 owner; existing groups retain their original ownership and permission limits.
+
+Set `profiles.<profile>.preferences.autoDissolveArchivedGroups` in
+`~/.lark-channel/config.json` to enable automatic dissolution. It defaults to
+`false`. When enabled, newly confirmed session archives dissolve their bound
+personal workgroup, including archives detected from the native app. Auxiliary
+groups and previously archived sessions are excluded. If Feishu refuses to
+dissolve the group, the archive notice still offers the manual dissolution button.
+
 AA discovery, automatic group creation and native archive checks run every
 15 seconds through the same generic worker scan.
 

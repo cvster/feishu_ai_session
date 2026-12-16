@@ -572,10 +572,16 @@ async function handlePanel(args: string, ctx: CommandContext): Promise<void> {
   if (action === 'session-archive') {
     const target = panelCandidate(ctx, arg, 'session');
     if (!target) return reply(ctx, '此会话操作已过期，请刷新“现有会话”后重试。');
-    const deletes = ctx.controls.toolRegistry?.find(target.toolId ?? ctx.controls.profileConfig.agentKind)?.sessions?.archiveEffect === 'delete';
+    const tool = ctx.controls.toolRegistry?.find(target.toolId ?? ctx.controls.profileConfig.agentKind);
+    const deletes = tool?.sessions?.archiveEffect === 'delete';
+    const personalScope = tool && ctx.controls.toolBindings?.personalOwner({
+      toolId: tool.id, sourceId: target.sourceId ?? tool.sourceId, nativeId: target.threadId,
+    });
+    const autoDissolve = !!personalScope && autoDissolvesGroup(ctx, personalScope, target.threadId);
     await showPanelCard(ctx, panelConfirmationCard({
       title: '确认归档会话',
-      description: deletes ? '归档会删除 Pi 原生会话及全部历史，Pi /resume 中也将不再显示；不能通过桥接恢复。' : '会话会从活动列表移入归档，但完整对话记录仍然保留。',
+      description: (deletes ? '归档会删除 Pi 原生会话及全部历史，Pi /resume 中也将不再显示；不能通过桥接恢复。' : '会话会从活动列表移入归档，但完整对话记录仍然保留。') +
+        (autoDissolve ? '归档成功后，关联的个人工作群会自动解散，群聊解散后无法恢复。' : ''),
       confirmText: deletes ? '确认归档并删除历史' : '确认归档（保留记录）',
       confirmCmd: 'panel.session-archive-confirm',
       token: arg,
@@ -607,6 +613,7 @@ async function handlePanel(args: string, ctx: CommandContext): Promise<void> {
       archiveCmd: 'panel.group-finish-confirm',
       dissolveCmd: 'panel.group-finish-dissolve',
       token: arg,
+      autoDissolve: autoDissolvesGroup(ctx, target.chatId, target.threadId),
       archiveEffect: ctx.controls.toolRegistry?.find(target.toolId ?? ctx.controls.profileConfig.agentKind)?.sessions?.archiveEffect,
     }));
     return;
@@ -911,6 +918,11 @@ function usesArchiveNotification(ctx: CommandContext, scope: string, nativeId?: 
       (!row.sourceId || row.sourceId === binding.sourceId) && (!row.botAppId || row.botAppId === ctx.controls.profileConfig.accounts.app.id));
 }
 
+function autoDissolvesGroup(ctx: CommandContext, scope: string, nativeId?: string): boolean {
+  return ctx.controls.profileConfig.preferences.autoDissolveArchivedGroups === true &&
+    usesArchiveNotification(ctx, scope, nativeId ?? ctx.controls.toolBindings?.get(scope)?.nativeId);
+}
+
 async function finishPanelGroup(ctx: CommandContext, token: string, dissolve = false): Promise<void> {
   const target = panelCandidate(ctx, token, 'group');
   if (!target) return reply(ctx, '此工作群操作已过期，请刷新“工作群”后重试。');
@@ -920,6 +932,8 @@ async function finishPanelGroup(ctx: CommandContext, token: string, dissolve = f
   const binding = ctx.controls.toolBindings?.get(target.chatId);
   const nativeId = target.threadId ?? binding?.nativeId;
   const notified = usesArchiveNotification(ctx, target.chatId, nativeId);
+  const autoDissolve = notified && ctx.controls.profileConfig.preferences.autoDissolveArchivedGroups === true;
+  const notify = !(dissolve && autoDissolve);
   const toolId = target.toolId ?? binding?.toolId ?? ctx.controls.profileConfig.agentKind;
   if (scopes.length === 0) await controlsForTool(ctx.controls, toolId).workerReplySync?.stopScope(target.chatId);
   const tool = ctx.controls.toolRegistry?.find(toolId);
@@ -928,15 +942,16 @@ async function finishPanelGroup(ctx: CommandContext, token: string, dissolve = f
     catch (error) { await reply(ctx, `❌ 会话归档失败，群保持不变：${errorText(error)}`); return; }
   }
   if (binding && nativeId) { ctx.controls.toolBindings!.archive(toolId, binding.sourceId, nativeId); await ctx.controls.toolBindings!.flush(); }
-  await archiveGroupInput(ctx, target.chatId, nativeId ?? `pending-${toolId}`);
+  await archiveGroupInput(ctx, target.chatId, nativeId ?? `pending-${toolId}`, notify);
   panelCandidates.delete(token);
   const notice = `✓ 已归档工作群「${target.name}」，后续消息不再响应。` +
     (tool?.sessions?.archiveEffect === 'delete' ? `Pi 原生会话及历史已删除，${dissolve ? '正在解散群。' : '群已保留。'}` :
       dissolve ? '正在解散群，原生会话历史保留。' : '群和会话历史已保留。');
-  if (notified) await ctx.controls.sessionArchiveNotifications!.flush();
+  if (notified && notify) await ctx.controls.sessionArchiveNotifications!.flush();
   else await ctx.channel.send(target.chatId, { text: notice });
   if (dissolve) await dissolveArchivedGroup(ctx, target.chatId, tool?.sessions?.archiveEffect);
-  else if (ctx.msg.chatId !== target.chatId) await reply(ctx, notice);
+  else if (ctx.msg.chatId !== target.chatId) await reply(ctx, autoDissolve
+    ? archiveGroupResult(ctx.sessionCatalog!, target.chatId) : notice);
 }
 
 /** Web entry to the same personal group creation as `/new chat`; replies go to `ctx.msg.chatId`. */
@@ -1758,12 +1773,16 @@ async function handleStop(args: string, ctx: CommandContext, strict = false): Pr
   // render loop will mark the card as interrupted and re-render.
 }
 
-async function archiveGroupInput(ctx: CommandContext, chatId: string, nativeId: string): Promise<void> {
+function archiveGroupResult(catalog: SessionCatalog, chatId: string): string {
+  return catalog.isChatDissolved(chatId) ? '✓ 会话已归档并解散群。' : '✓ 会话已归档，群尚未解散。';
+}
+
+async function archiveGroupInput(ctx: CommandContext, chatId: string, nativeId: string, notify = true): Promise<void> {
   const matches = (scope: string) => scope === chatId || scope.startsWith(`${chatId}:`);
   const scopes = new Set([chatId, ...(ctx.sessionCatalog?.entries() ?? []).filter(e => matches(e.scopeId)).map(e => e.scopeId),
     ...(ctx.pending?.snapshot() ?? []).filter(e => matches(e.scope)).map(e => e.scope)]);
   for (const scope of scopes) {
-    ctx.sessionCatalog?.archiveScope(scope, nativeId, true);
+    ctx.sessionCatalog?.archiveScope(scope, nativeId, notify);
     ctx.sessions.remove(scope);
     ctx.pending?.cancel(scope);
     await ctx.controls.workerInbox?.rejectScope(scope);
@@ -1825,6 +1844,7 @@ async function handleFinish(args: string, ctx: CommandContext): Promise<void> {
       ctx.msg.chatId,
       finishTaskConfirmationCard(ctx.controls.profileConfig.agentKind, {
         archiveEffect: ctx.controls.toolRegistry?.find(ctx.controls.profileConfig.agentKind)?.sessions?.archiveEffect,
+        autoDissolve: autoDissolvesGroup(ctx, ctx.msg.chatId),
       }),
       commandReplyOptions(ctx),
     );
@@ -1835,7 +1855,6 @@ async function handleFinish(args: string, ctx: CommandContext): Promise<void> {
   const groupScopes = ctx.activeRuns
     .scopes()
     .filter((scope) => scope === ctx.msg.chatId || scope.startsWith(`${ctx.msg.chatId}:`));
-  // Legacy finish.confirm cards also archive only; never dissolve a group.
   await reply(
     ctx,
     `⏳ 正在停止任务并归档当前 ${toolName} 会话…`,
@@ -1852,22 +1871,25 @@ async function handleFinish(args: string, ctx: CommandContext): Promise<void> {
   const toolId = ctx.controls.profileConfig.agentKind;
   const tool = ctx.controls.toolRegistry?.find(toolId), binding = ctx.controls.toolBindings?.get(ctx.scope);
   const nativeId = catalogEntry?.threadId ?? catalogEntry?.sessionId ?? binding?.nativeId;
+  const autoDissolve = notified && ctx.controls.profileConfig.preferences.autoDissolveArchivedGroups === true;
+  const notify = !(dissolve && autoDissolve);
   if (nativeId && tool?.sessions?.nativeArchive) {
     try { await tool.sessions.archive(nativeId); }
     catch (error) { await reply(ctx, `❌ 会话归档失败：${errorText(error)}`); return; }
   }
   if (binding && nativeId) { ctx.controls.toolBindings!.archive(toolId, binding.sourceId, nativeId); await ctx.controls.toolBindings!.flush(); }
-  ctx.sessionCatalog?.archiveScope(ctx.scope, nativeId ?? `pending-${toolId}`, true);
+  ctx.sessionCatalog?.archiveScope(ctx.scope, nativeId ?? `pending-${toolId}`, notify);
   if (ctx.sessionCatalog && ctx.sessionCatalogIdentity) {
     if (nativeId) ctx.sessionCatalog.archiveNativeSession(toolId, nativeId, binding?.sourceId);
     else ctx.sessionCatalog.archiveActive({ ...ctx.sessionCatalogIdentity, now: Date.now() });
     await ctx.sessionCatalog.flush();
   }
-  await archiveGroupInput(ctx, ctx.msg.chatId, catalogEntry?.threadId ?? catalogEntry?.sessionId ?? binding?.nativeId ?? `pending-${ctx.controls.profileConfig.agentKind}`);
+  await archiveGroupInput(ctx, ctx.msg.chatId, nativeId ?? `pending-${toolId}`, notify);
   log.info('command', 'finish', { chatId: ctx.msg.chatId, threadId: catalogEntry?.threadId, stoppedRuns: groupScopes.length });
-  if (notified)
+  if (notified && notify) {
     await ctx.controls.sessionArchiveNotifications!.flush();
-  else await reply(ctx, `✓ 当前 ${toolName} 会话已归档，后续消息不再响应。` +
+    if (autoDissolve && ctx.fromWeb) await reply(ctx, archiveGroupResult(ctx.sessionCatalog!, ctx.msg.chatId));
+  } else await reply(ctx, `✓ 当前 ${toolName} 会话已归档，后续消息不再响应。` +
     (tool?.sessions?.archiveEffect === 'delete' ? `Pi 原生会话及历史已删除，${dissolve ? '正在解散群。' : '群已保留。'}` :
       dissolve ? '正在解散群，原生会话历史保留。' : '群和会话历史已保留。'));
   if (dissolve) await dissolveArchivedGroup(ctx, ctx.msg.chatId, tool?.sessions?.archiveEffect);
