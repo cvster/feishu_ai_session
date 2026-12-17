@@ -6,7 +6,6 @@ import type { Controls } from '../../../src/commands/index.js';
 import type { SessionCatalog, SessionCatalogEntry } from '../../../src/session/catalog.js';
 import type { WorkspaceStore } from '../../../src/workspace/store.js';
 import {
-  aaSessionVersion,
   isAaSession,
   syncAaSessionGroupsOnce,
   startAaSessionGroupSync,
@@ -105,21 +104,6 @@ describe('AA session automatic groups', () => {
     expect(isAaSession({ ...base, name: '  AA project' })).toBe(true);
     expect(isAaSession({ ...base, name: 'aa project' })).toBe(false);
     expect(isAaSession(base)).toBe(false);
-  });
-
-  it('recognizes one or two trailing digits as a session version', () => {
-    expect(aaSessionVersion('AA-脚踝自动标零3 (1)')).toEqual({ family: 'AA-脚踝自动标零3 (1)' });
-    expect(aaSessionVersion('AA-脚踝自动标零2')).toEqual({
-      family: 'AA-脚踝自动标零',
-      version: 2,
-    });
-    expect(aaSessionVersion('AA-脚踝自动标零12')).toEqual({
-      family: 'AA-脚踝自动标零',
-      version: 12,
-    });
-    expect(aaSessionVersion('AA-t3-ota模型下载2-Wait')).toEqual({
-      family: 'AA-t3-ota模型下载2-Wait',
-    });
   });
 
   it('creates and binds one group per unbound AA session without duplicating it', async () => {
@@ -249,7 +233,7 @@ describe('AA session automatic groups', () => {
     expect(h.sessionCatalog.archiveThread).not.toHaveBeenCalled();
   });
 
-  it('creates only the highest trailing-number version during an initial scan', async () => {
+  it('creates independent groups for both numbered AA sessions', async () => {
     const h = createHarness([
       historyThread('thread-v2', 'AA-脚踝自动标零2', 2),
       historyThread('thread-v3', 'AA-脚踝自动标零3', 3),
@@ -257,58 +241,44 @@ describe('AA session automatic groups', () => {
 
     await syncAaSessionGroupsOnce(h.deps);
 
-    expect(h.created).toHaveLength(1);
-    expect(h.created[0]).toMatchObject({
-      name: 'AA-脚踝自动标零3',
-      inviteUserIds: ['ou_owner'],
-    });
+    expect(h.created.map(chat => chat.name)).toEqual(['AA-脚踝自动标零2', 'AA-脚踝自动标零3']);
     expect(h.sessionCatalog.upsertActive).toHaveBeenCalledWith(
-      expect.objectContaining({ threadId: 'thread-v3', recentTurnReplayCount: 3 }),
+      expect.objectContaining({ scopeId: 'oc_auto_1', threadId: 'thread-v2', recentTurnReplayCount: 3 }),
+    );
+    expect(h.sessionCatalog.upsertActive).toHaveBeenCalledWith(
+      expect.objectContaining({ scopeId: 'oc_auto_2', threadId: 'thread-v3', recentTurnReplayCount: 3 }),
     );
   });
 
-  it('reuses and renames the previous version group for a newer session', async () => {
-    const history = [
+  it('creates a separate group for a newer numbered AA session while preserving the existing binding', async () => {
+    const h = createHarness([
       historyThread('thread-v2', 'AA-脚踝自动标零2', 2),
       historyThread('thread-v3', 'AA-脚踝自动标零3', 3),
-    ];
-    const h = createHarness(history, {
+    ], {
       knownChats: [{ id: 'oc_existing', name: 'AA-脚踝自动标零2' }],
       entries: [catalogEntry('oc_existing', 'thread-v2')],
     });
 
     await syncAaSessionGroupsOnce(h.deps);
 
-    expect(h.created).toHaveLength(0);
-    expect(h.channel.rawClient.im.v1.chat.update).toHaveBeenCalledWith({
-      path: { chat_id: 'oc_existing' },
-      data: { name: 'AA-脚踝自动标零3' },
-    });
-    expect(h.sessionCatalog.archiveActive).toHaveBeenCalledWith(
-      expect.objectContaining({ threadId: 'thread-v2' }),
+    expect(h.created.map(chat => chat.name)).toEqual(['AA-脚踝自动标零3']);
+    expect(h.channel.rawClient.im.v1.chat.update).not.toHaveBeenCalled();
+    expect(h.sessionCatalog.entries()).toContainEqual(
+      expect.objectContaining({ scopeId: 'oc_existing', threadId: 'thread-v2', status: 'active' }),
     );
+    expect(h.sessionCatalog.upsertActive).toHaveBeenCalledOnce();
     expect(h.sessionCatalog.upsertActive).toHaveBeenCalledWith(
-      expect.objectContaining({
-        scopeId: 'oc_existing',
-        threadId: 'thread-v3',
-        botAppId: 'cli_test',
-        recentTurnReplayCount: null,
-      }),
+      expect.objectContaining({ scopeId: 'oc_auto_1', threadId: 'thread-v3', recentTurnReplayCount: 3 }),
     );
   });
 
-  it('does not reuse a previous group archived by the awaited status lookup', async () => {
-    const h = createHarness([historyThread('old', 'AA任务2', 2), historyThread('new', 'AA任务3', 3)], {
-      knownChats: [{ id: 'oc_existing', name: 'AA任务2' }], entries: [catalogEntry('oc_existing', 'old')],
-    });
-    let closed = false;
-    Object.assign(h.sessionCatalog, { isScopeArchived: () => closed });
-    const tool = h.deps.controls.toolRegistry!.get('codex'), list = tool.listSessions; let reads = 0;
-    tool.listSessions = async () => { if (++reads > 1) closed = true; return list(); };
+  it('continues to suppress automatic replacement for sessions whose groups were dissolved', async () => {
+    const h = createHarness([historyThread('dissolved', 'AA-matter-v3', 1)]);
+    h.sessionCatalog.isAutoGroupSuppressed = vi.fn(() => true);
+
     await syncAaSessionGroupsOnce(h.deps);
-    expect(h.channel.rawClient.im.v1.chat.update).not.toHaveBeenCalled();
-    expect(h.created).toHaveLength(1);
-    expect(h.sessionCatalog.upsertActive).toHaveBeenCalledWith(expect.objectContaining({ scopeId: 'oc_auto_1', threadId: 'new' }));
+
+    expect(h.created).toEqual([]);
   });
 
   it('does not let a binding from a chat invisible to the current bot suppress creation', async () => {
@@ -473,11 +443,6 @@ function createHarness(
         archived += 1;
       }
       return archived;
-    }),
-    archiveActive: vi.fn((entry: SessionCatalogEntry) => {
-      const stored = entries.find((candidate) => candidate.key === entry.key);
-      if (stored) stored.status = 'archived';
-      return Boolean(stored);
     }),
     upsertActive: vi.fn((input: SessionCatalogEntry) => {
       const entry = { ...input, key: `${input.scopeId}-new`, status: 'active', updatedAt: 2 } as SessionCatalogEntry;

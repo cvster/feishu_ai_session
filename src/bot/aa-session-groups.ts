@@ -17,8 +17,8 @@ import { recoverArchivedRoutes } from '../session/archive-recovery';
 import { type CodexThreadHistoryEntry } from '../session/codex-history';
 import type { WorkspaceStore } from '../workspace/store';
 import { ensureSessionGroupAvatar } from './group-avatar';
-import { createBoundChat, renameChat } from './group';
-import { fetchKnownChatsResult, type KnownChat } from './lark-info';
+import { createBoundChat } from './group';
+import { fetchKnownChatsResult } from './lark-info';
 
 const DEFAULT_SYNC_INTERVAL_MS = 15_000;
 const HISTORY_LIMIT = 10_000;
@@ -182,16 +182,14 @@ async function syncAaToolOnce(deps: AaSessionGroupSyncDeps): Promise<void> {
     !deps.sessionCatalog.isScopeArchived?.(entry.scopeId)).map(entry => entry.scopeId));
   for (const chatId of personalChats) await ensureSessionGroupAvatar(deps.channel, toolId, chatId).catch(error =>
     log.warn('group-avatar', 'backfill-failed', { toolId, chatId, error: errorText(error) }));
-  const aaCandidates = latestVersionSessions(history).filter(
+  const candidates = history.filter(
     (thread) => isAaSession(thread) && !deps.controls.auxiliary?.isAuxiliaryNative(toolId, sourceId, thread.threadId) && !boundThreadIds.has(thread.threadId) &&
       !deps.controls.toolBindings?.personalOwner({ toolId, sourceId, nativeId: thread.threadId }) &&
       !isArchived(thread.threadId) && !isSuppressed(thread.threadId) && !unverifiedOwnedThreads.has(thread.threadId),
   );
-  const candidates = aaCandidates;
   if (candidates.length === 0) return;
 
   const usedNames = new Set(knownChatsResult.chats.map((chat) => chat.name.trim()));
-  const historyByThreadId = new Map(history.map((thread) => [thread.threadId, thread]));
 
   const synchronize = async (thread: CodexThreadHistoryEntry) => {
     // The shared lease makes manual and automatic creation atomic for this native ID.
@@ -213,98 +211,6 @@ async function syncAaToolOnce(deps: AaSessionGroupSyncDeps): Promise<void> {
     }
     const current = await deps.controls.toolRegistry?.find(toolId)?.listSessions();
     if (current && !current.some(row => row.nativeId === thread.threadId && !row.archived)) return;
-    const previous = findPreviousVersionBinding(
-      thread,
-      deps.sessionCatalog.entries().filter((entry) => isBinding(entry) && !deps.sessionCatalog.isScopeArchived?.(entry.scopeId)).map(entry => ({ ...entry, threadId: nativeId(entry) })),
-      historyByThreadId,
-      currentBotAppId,
-      knownChatIds,
-    );
-    if (previous) {
-      const oldChat: KnownChat | undefined = deps.controls.knownChats?.find(
-        (chat) => chat.id === previous.scopeId,
-      );
-      const namesWithoutCurrent = new Set(usedNames);
-      if (oldChat?.name) namesWithoutCurrent.delete(oldChat.name.trim());
-      const name = deps.toolId ? uniqueToolGroupName(thread.name!, namesWithoutCurrent, toolId) : uniqueGroupName(thread.name!, namesWithoutCurrent);
-      const access = canUseGroup(
-        deps.controls.profileConfig,
-        deps.controls,
-        previous.scopeId,
-        actorId,
-      );
-      const policy = evaluateRunPolicy({
-        scope: { source: 'im', chatId: previous.scopeId, actorId },
-        attachments: [],
-        prompt: '',
-        requestedCwd: workspace.cwdRealpath,
-        cwdRealpath: workspace.cwdRealpath,
-        access,
-        capability,
-        profileConfig: deps.controls.profileConfig,
-        now: Date.now(),
-      });
-      if (!policy.ok) {
-        log.warn('aa-session-groups', 'policy-denied-before-upgrade', {
-          chatId: previous.scopeId,
-          threadId: thread.threadId,
-        });
-        return;
-      }
-      try {
-        if (isArchived(thread.threadId) ||
-            deps.sessionCatalog.isScopeArchived?.(previous.scopeId)) return;
-        if (oldChat?.name.trim() !== name) {
-          await renameChat(deps.channel, previous.scopeId, name);
-        }
-        deps.sessionCatalog.archiveActive(previous);
-        deps.sessionCatalog.archiveNativeSession(toolId, thread.threadId, sourceId);
-        deps.sessionCatalog.upsertActive({
-          scopeId: previous.scopeId,
-          agentId: toolId,
-          sourceId,
-          cwdRealpath: workspace.cwdRealpath,
-          policyFingerprint: policy.policyFingerprint,
-          ...nativeSessionFields(toolId, thread.threadId),
-          botAppId: currentBotAppId,
-          recentTurnReplayCount: null,
-        });
-        deps.controls.toolBindings?.set(previous.scopeId, { toolId, sourceId, nativeId: thread.threadId, nativeCreated: true, name });
-        await deps.controls.toolBindings?.flush();
-        deps.workspaces.setCwd(previous.scopeId, workspace.cwdRealpath);
-        await Promise.all([deps.workspaces.flush(), deps.sessionCatalog.flush()]);
-        await persistAllowedChat(deps.controls, previous.scopeId);
-      } catch (err) {
-        log.fail('aa-session-groups', err, {
-          step: 'upgrade-chat',
-          chatId: previous.scopeId,
-          threadId: thread.threadId,
-        });
-        return;
-      }
-      if (oldChat?.name) usedNames.delete(oldChat.name.trim());
-      usedNames.add(name);
-      deps.controls.knownChats = [
-        ...(deps.controls.knownChats ?? []).filter((chat) => chat.id !== previous.scopeId),
-        { id: previous.scopeId, name },
-      ];
-      boundThreadIds.add(thread.threadId);
-      await sendManagedCard(
-        deps.channel,
-        previous.scopeId,
-        newChatWorkspaceCard(name, { threadId: thread.threadId, existing: true }, toolId),
-      ).catch((err) => log.warn('aa-session-groups', 'upgrade-welcome-failed', {
-        chatId: previous.scopeId,
-        err: errorText(err),
-      }));
-      log.info('aa-session-groups', 'upgraded', {
-        chatId: previous.scopeId,
-        fromThreadId: previous.threadId,
-        threadId: thread.threadId,
-        name,
-      });
-      return;
-    }
     const name = deps.toolId ? uniqueToolGroupName(thread.name!, usedNames, toolId) : uniqueGroupName(thread.name!, usedNames);
     let created;
     try {
@@ -404,72 +310,6 @@ function isCurrentBotBinding(
 
 export function isAaSession(thread: CodexThreadHistoryEntry): boolean {
   return Boolean(thread.name?.trimStart().startsWith('AA'));
-}
-
-export interface AaSessionVersion {
-  family: string;
-  version?: number;
-}
-
-export function aaSessionVersion(name: string): AaSessionVersion {
-  const normalized = normalizeTitle(name);
-  const match = /^(.*?)(\d{1,2})$/u.exec(normalized);
-  const family = match?.[1]?.trimEnd();
-  if (!match || !family) return { family: normalized };
-  return { family, version: Number.parseInt(match[2]!, 10) };
-}
-
-function latestVersionSessions(history: CodexThreadHistoryEntry[]): CodexThreadHistoryEntry[] {
-  const latest = new Map<string, CodexThreadHistoryEntry>();
-  for (const thread of history) {
-    if (!isAaSession(thread) || !thread.name) continue;
-    const parsed = aaSessionVersion(thread.name);
-    if (parsed.version === undefined) {
-      latest.set(`thread:${thread.threadId}`, thread);
-      continue;
-    }
-    const key = `family:${parsed.family}`;
-    const current = latest.get(key);
-    if (!current || isNewerVersion(thread, current)) latest.set(key, thread);
-  }
-  return [...latest.values()];
-}
-
-function isNewerVersion(
-  candidate: CodexThreadHistoryEntry,
-  current: CodexThreadHistoryEntry,
-): boolean {
-  const candidateVersion = aaSessionVersion(candidate.name ?? '').version ?? -1;
-  const currentVersion = aaSessionVersion(current.name ?? '').version ?? -1;
-  if (candidateVersion !== currentVersion) return candidateVersion > currentVersion;
-  return candidate.updatedAtMs > current.updatedAtMs;
-}
-
-function findPreviousVersionBinding(
-  target: CodexThreadHistoryEntry,
-  entries: SessionCatalogEntry[],
-  historyByThreadId: Map<string, CodexThreadHistoryEntry>,
-  currentBotAppId: string,
-  knownChatIds: Set<string>,
-): SessionCatalogEntry | undefined {
-  if (!target.name) return undefined;
-  const targetVersion = aaSessionVersion(target.name);
-  if (targetVersion.version === undefined) return undefined;
-  return entries
-    .filter((entry) => {
-      if (!entry.threadId || !isCurrentBotBinding(entry, currentBotAppId, knownChatIds)) return false;
-      const previous = historyByThreadId.get(entry.threadId);
-      if (!previous?.name) return false;
-      const previousVersion = aaSessionVersion(previous.name);
-      return previousVersion.family === targetVersion.family &&
-        previousVersion.version !== undefined &&
-        previousVersion.version < targetVersion.version!;
-    })
-    .sort((a, b) => {
-      const aVersion = aaSessionVersion(historyByThreadId.get(a.threadId!)?.name ?? '').version ?? -1;
-      const bVersion = aaSessionVersion(historyByThreadId.get(b.threadId!)?.name ?? '').version ?? -1;
-      return bVersion - aVersion || b.updatedAt - a.updatedAt;
-    })[0];
 }
 
 function concreteInviteOpenIds(controls: Controls): string[] {

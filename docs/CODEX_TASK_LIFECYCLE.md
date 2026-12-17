@@ -67,7 +67,7 @@ set `CODEX_IDLE_TEST_BINARY` and run
 ## Archived Feishu groups stay closed
 
 A true Codex archive (from Feishu, Desktop, or another client) is distinct
-from retiring a bridge binding during workspace changes or AA version upgrades.
+from retiring a bridge binding during workspace changes.
 The synchronizer checks the public `thread/list` archive filter, exhausting
 pagination, before reply/name synchronization. Ordinary group input performs
 a fresh check before submission; a failed lookup rejects input with a retry
@@ -133,7 +133,9 @@ groups and previously archived sessions are excluded. If Feishu refuses to
 dissolve the group, the archive notice still offers the manual dissolution button.
 
 AA discovery, automatic group creation and native archive checks run every
-15 seconds through the same generic worker scan.
+15 seconds through the same generic worker scan. Each eligible AA session has
+its own personal workgroup, identified by its native session ID. Numbered titles
+such as `AA-matter-v3` and `AA-matter-v4` use independent groups.
 
 ## Dissolved groups lose their live bridge routes
 
