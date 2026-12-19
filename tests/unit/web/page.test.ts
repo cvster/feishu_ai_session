@@ -608,10 +608,14 @@ it('only offers immediate execution on the queue item with a worker steering tok
   h.requests[0]!.resolve({ ...view, queuedMessages: [{ id: a.id, text: a.text, submitting: true }, b] }); await h.settle();
   const queue = h.node('queued-messages');
   expect(queue.children[1]!.text).toContain('提交中');
-  expect(queue.children[1]!.querySelectorAll('button').map(button => button.text)).toEqual(['复制']);
+  const actions = () => queue.children[1]!.querySelectorAll('button').map(button => [button.text, button.disabled]);
+  expect(actions()).toEqual([['复制', false], ['立即执行', true], ['删除', false]]);
   expect(queue.children[2]!.querySelectorAll('button').map(button => button.text)).toEqual(['复制', '删除']);
+  h.streams.at(-1)!.emit('snapshot', { sessions: h.rows, conversation: { ...view,
+    queuedMessages: [{ id: a.id, text: a.text, submitting: true, removeDisabled: true }, b] } });
+  expect(actions()).toEqual([['复制', false], ['立即执行', true], ['删除', true]]);
   h.streams.at(-1)!.emit('snapshot', { sessions: h.rows, conversation: { ...view, queuedMessages: [a, b] } });
-  expect(queue.children[1]!.querySelectorAll('button').map(button => button.text)).toEqual(['复制', '立即执行', '删除']);
+  expect(actions()).toEqual([['复制', false], ['立即执行', false], ['删除', false]]);
   const buttons = queue.querySelectorAll('button').filter(button => button.text === '立即执行');
   expect(buttons).toHaveLength(1);
   const click = buttons[0]!.onclick!(); await h.settle();

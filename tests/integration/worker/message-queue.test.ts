@@ -48,8 +48,9 @@ it('adds the card action only to a compatible queued job and restricts it to its
     expect(incoming?.messageId).toBe(pending.messageId);
     expect(incoming).toMatchObject({ submitting: true });
     const incomingCard = JSON.stringify(queueFooter([incoming!]));
-    expect(incomingCard).toContain('提交中');
-    expect(incomingCard).not.toContain('queue.remove');
+    expect(incomingCard).toContain('"content":"立即执行"');
+    expect(incomingCard).toContain('"disabled":true');
+    expect(incomingCard).toContain('queue.remove');
     expect(incomingCard).not.toContain('queue.steer');
     const token = selected!.steerId!;
     expect(JSON.stringify(queueFooter([selected!]))).toContain('"cmd":"queue.steer","arg":"' + token + '"');
@@ -77,7 +78,13 @@ it('keeps a submitting preview until the worker publishes both actions without a
     const [before] = h.queue.list('oc_group');
     expect(before).toMatchObject({ submitting: true });
     h.pending.cancel('oc_group');
-    expect(h.queue.list('oc_group')).toEqual([before]);
+    const during = h.queue.list('oc_group');
+    expect(during).toEqual([{ ...before, removeDisabled: true }]);
+    const handoff = JSON.stringify(queueFooter(during));
+    expect(handoff).toContain('"content":"立即执行"');
+    expect(handoff).toContain('"content":"删除"');
+    expect(handoff).not.toContain('queue.remove');
+    expect(handoff).not.toContain('queue.steer');
     await submit('waiting');
     runtime.jobs = await h.client.list();
     const items = h.queue.list('oc_group');

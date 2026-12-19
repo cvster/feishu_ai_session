@@ -134,11 +134,12 @@ function renderQueue(c){
       if(item.status==='send_unknown'){preview.textContent+=' · 发送未确认';const failed=failedActions(c.session.id,item.id.slice(6));if(failed)row.append(failed);}
       continue;
     }
-    if(item.submitting){row.append(el('span','提交中…','muted'));continue;}
+    if(item.submitting)preview.textContent+=' · 提交中…';
     const button=el('button','删除','danger');
-    const steer=item.steerId?el('button','立即执行'):null,mutations=steer?[button,steer]:[button];
+    const steer=item.steerId||item.submitting?el('button','立即执行'):null,mutations=steer?[button,steer]:[button];
     const queueKey=c.session.id+':'+item.id;
-    for(const action of mutations){action.type='button';action.disabled=queueRemoving.has(queueKey);}
+    const syncActions=()=>{const busy=queueRemoving.has(queueKey);button.disabled=busy||!!item.removeDisabled;if(steer)steer.disabled=busy||!item.steerId;};
+    for(const action of mutations)action.type='button';syncActions();
     button.setAttribute('aria-label','删除排队消息：'+item.text.slice(0,40));
     if(steer)steer.setAttribute('aria-label','立即执行排队消息：'+item.text.slice(0,40));
     const change=async data=>{if(selected!==c.session.id||queueRemoving.has(queueKey))return;queueRemoving.add(queueKey);
@@ -147,10 +148,10 @@ function renderQueue(c){
         for(const id of item.requestIds||[])localMessages.delete(id);const cached=chatCache.get(c.session.id);if(cached)cached.snapshot={...cached.snapshot,queuedMessages:result.queuedMessages};
         renderQueue({...c,queuedMessages:result.queuedMessages});
       }catch(e){if(selected===c.session.id)$('message-error').textContent=e.message;}
-      finally{queueRemoving.delete(queueKey);lastQueue='';for(const action of mutations)action.disabled=false;}
+      finally{queueRemoving.delete(queueKey);lastQueue='';syncActions();}
     };
-    button.onclick=()=>change({id:item.id});
-    if(steer)steer.onclick=()=>change({action:'steer',id:item.steerId});
+    if(!item.removeDisabled)button.onclick=()=>change({id:item.id});
+    if(steer&&item.steerId)steer.onclick=()=>change({action:'steer',id:item.steerId});
     if(steer)row.append(steer);row.append(button);
   }
 }

@@ -13,7 +13,7 @@ import { canSteerQueuedJob, isJobWaiting, jobNativeId } from '../worker/protocol
 import {executionBinding} from '../tools/execution-routes';
 import {isWebScope} from '../web/routes';
 
-export interface QueuedMessage { id: string; text: string; senderName: string; createdAtMs: number; messageId?: string; messageIds?:string[]; requestIds?: string[]; steerId?: string; submitting?: true }
+export interface QueuedMessage { id: string; text: string; senderName: string; createdAtMs: number; messageId?: string; messageIds?:string[]; requestIds?: string[]; steerId?: string; submitting?: true; removeDisabled?: true }
 export interface MessageQueue {
   list(scope: string): QueuedMessage[];
   remove(scope: string, id: string, actor: string): Promise<boolean>;
@@ -47,6 +47,7 @@ export function createMessageQueue(controls: Controls, pending: PendingQueue, ca
     return receipts.filter(e =>
       !accepted.has(e.requestId) && (!e.queued || waiting.has(e.requestId) || showHandoff)).map(e => ({ ...e, inbox: inbox!,
         submitting: showHandoff && e.queued,
+        removeDisabled: e.queued && !waiting.has(e.requestId),
         id: deliveryUuid(JSON.stringify([controls.profileConfig.accounts.app.id, scope, binding.toolId, binding.sourceId, binding.nativeId, e.requestId])) }));
   }
   function workerEntries(scope:string){
@@ -74,7 +75,8 @@ export function createMessageQueue(controls: Controls, pending: PendingQueue, ca
       return candidates[0]?.[0] === id ? this.list(scope) : [];
     },
     list: scope => [...entries(scope, true).map(e => ({ id: e.id, messageId: e.message.messageId, text: e.message.content || '[附件消息]', senderName: e.message.senderName ?? '用户', createdAtMs: Number(e.message.createTime),
-      ...(e.submitting ? { submitting: true as const } : {}) })),
+      ...(e.submitting ? { submitting: true as const } : {}),
+      ...(e.removeDisabled ? { removeDisabled: true as const } : {}) })),
       ...workerEntries(scope).map(e=>({id:e.id,messageId:e.messages[0]?.messageId,messageIds:e.messages.map(m=>m.messageId),text:e.messages.map(m=>m.content||'[附件消息]').join('\n\n')||'已接收的任务',senderName:[...new Set(e.messages.map(m=>m.senderName??'用户'))].join('、'),createdAtMs:e.job.createdAt,...(e.steerId ? {steerId:e.steerId} : {})}))],
     async steer(scope, id, actor) {
       const entry = workerEntries(scope).find(row => row.steerId === id);
