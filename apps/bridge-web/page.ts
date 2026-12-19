@@ -126,12 +126,19 @@ function renderQueue(c){
   const box=$('queued-messages'),server=(c.queuedMessages||[]).filter(item=>!c.turns.some(turn=>!['queued','cancelled'].includes(turn.status)&&turn.requestIds?.some(id=>item.requestIds?.includes(id)))),locals=[...localMessages.values()].filter(turn=>turn.sessionId===c.session.id&&turn.placement==='queue'&&!c.turns.some(t=>!['queued','cancelled'].includes(t.status)&&t.requestIds?.includes(turn.requestIds[0]))),items=[...server,...locals.filter(turn=>!server.some(item=>item.requestIds?.includes(turn.requestIds[0]))).map(turn=>({id:'local:'+turn.requestIds[0],text:turn.input,createdAtMs:turn.createdAtMs,local:true,status:turn.status}))],signature=JSON.stringify([c.session.id,items,[...queueRemoving],sending,current()?.canSend]);if(signature===lastQueue)return;lastQueue=signature;box.hidden=!items.length;box.replaceChildren();
   if(!items.length)return;
   box.append(el('div','排队消息（'+items.length+'）','queue-heading'));
-  for(const item of items){const row=el('div',undefined,'queue-row'),preview=el('span',item.text.replace(/\s+/g,' ').trim(),'queue-preview'),copy=el('button','复制'),button=el('button','删除','danger');
+  for(const item of items){const row=el('div',undefined,'queue-row'),preview=el('span',item.text.replace(/\s+/g,' ').trim(),'queue-preview'),copy=el('button','复制');
     copy.type='button';copy.setAttribute('aria-label','复制排队消息：'+item.text.slice(0,40));copy.onclick=async()=>{if(selected!==c.session.id)return;copy.disabled=true;try{await copyQueueText(item.text);copy.textContent='已复制';}catch(e){if(selected===c.session.id)$('message-error').textContent=e.message;}finally{copy.disabled=false;}};
+    row.append(preview,copy);box.append(row);
+    if(item.local){
+      if(item.status==='sending')preview.textContent+=' · 发送中…';
+      if(item.status==='send_unknown'){preview.textContent+=' · 发送未确认';const failed=failedActions(c.session.id,item.id.slice(6));if(failed)row.append(failed);}
+      continue;
+    }
+    if(item.submitting){row.append(el('span','提交中…','muted'));continue;}
+    const button=el('button','删除','danger');
     const steer=item.steerId?el('button','立即执行'):null,mutations=steer?[button,steer]:[button];
     const queueKey=c.session.id+':'+item.id;
-    for(const action of mutations){action.type='button';action.disabled=!!item.local||queueRemoving.has(queueKey);}
-    if(item.local)preview.textContent+=(item.status==='sending'?' · 发送中…':item.status==='send_unknown'?' · 发送未确认':'');
+    for(const action of mutations){action.type='button';action.disabled=queueRemoving.has(queueKey);}
     button.setAttribute('aria-label','删除排队消息：'+item.text.slice(0,40));
     if(steer)steer.setAttribute('aria-label','立即执行排队消息：'+item.text.slice(0,40));
     const change=async data=>{if(selected!==c.session.id||queueRemoving.has(queueKey))return;queueRemoving.add(queueKey);
@@ -140,14 +147,11 @@ function renderQueue(c){
         for(const id of item.requestIds||[])localMessages.delete(id);const cached=chatCache.get(c.session.id);if(cached)cached.snapshot={...cached.snapshot,queuedMessages:result.queuedMessages};
         renderQueue({...c,queuedMessages:result.queuedMessages});
       }catch(e){if(selected===c.session.id)$('message-error').textContent=e.message;}
-      finally{queueRemoving.delete(queueKey);lastQueue='';for(const action of mutations)action.disabled=!!item.local;}
+      finally{queueRemoving.delete(queueKey);lastQueue='';for(const action of mutations)action.disabled=false;}
     };
     button.onclick=()=>change({id:item.id});
     if(steer)steer.onclick=()=>change({action:'steer',id:item.steerId});
-    row.append(preview,copy);
-    const failed=item.local&&item.status==='send_unknown'?failedActions(c.session.id,item.id.slice(6)):null;
-    if(failed)row.append(failed);else {if(steer)row.append(steer);row.append(button);}
-    box.append(row);
+    if(steer)row.append(steer);row.append(button);
   }
 }
 function renderChat(c,restore=false,local=false){

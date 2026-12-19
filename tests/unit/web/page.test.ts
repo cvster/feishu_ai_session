@@ -604,8 +604,14 @@ it('only offers immediate execution on the queue item with a worker steering tok
   const h = harness(); await h.ready();
   const a = { id: 'a'.repeat(48), steerId: 'b'.repeat(48), text: '追加本条' };
   const b = { id: 'c'.repeat(48), text: '继续排队' };
-  h.requests[0]!.resolve({ ...h.conversation(0), queuedMessages: [a, b] }); await h.settle();
+  const view = h.conversation(0);
+  h.requests[0]!.resolve({ ...view, queuedMessages: [{ id: a.id, text: a.text, submitting: true }, b] }); await h.settle();
   const queue = h.node('queued-messages');
+  expect(queue.children[1]!.text).toContain('提交中');
+  expect(queue.children[1]!.querySelectorAll('button').map(button => button.text)).toEqual(['复制']);
+  expect(queue.children[2]!.querySelectorAll('button').map(button => button.text)).toEqual(['复制', '删除']);
+  h.streams.at(-1)!.emit('snapshot', { sessions: h.rows, conversation: { ...view, queuedMessages: [a, b] } });
+  expect(queue.children[1]!.querySelectorAll('button').map(button => button.text)).toEqual(['复制', '立即执行', '删除']);
   const buttons = queue.querySelectorAll('button').filter(button => button.text === '立即执行');
   expect(buttons).toHaveLength(1);
   const click = buttons[0]!.onclick!(); await h.settle();

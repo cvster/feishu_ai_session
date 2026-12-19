@@ -46,7 +46,11 @@ it('adds the card action only to a compatible queued job and restricts it to its
     runtime.canSteerQueue = true;
     const [incoming, selected] = h.queue.list('oc_group');
     expect(incoming?.messageId).toBe(pending.messageId);
-    expect(incoming?.steerId).toBeUndefined();
+    expect(incoming).toMatchObject({ submitting: true });
+    const incomingCard = JSON.stringify(queueFooter([incoming!]));
+    expect(incomingCard).toContain('提交中');
+    expect(incomingCard).not.toContain('queue.remove');
+    expect(incomingCard).not.toContain('queue.steer');
     const token = selected!.steerId!;
     expect(JSON.stringify(queueFooter([selected!]))).toContain('"cmd":"queue.steer","arg":"' + token + '"');
     await expect(h.queue.steer!('oc_group', token, 'stranger')).rejects.toThrow('只能立即执行');
@@ -55,6 +59,34 @@ it('adds the card action only to a compatible queued job and restricts it to its
     expect(h.queue.list('oc_group')).toEqual([incoming]);
     expect(await h.queue.steer!('oc_group', token, 'owner')).toBe(false);
     expect(steer).toHaveBeenCalledOnce();
+  } finally { h.finish(); h.pending.cancelAll(); await h.bindings.flush(); }
+});
+it('keeps a submitting preview until the worker publishes both actions without a duplicate receipt row', async () => {
+  const h = await setup(async () => true);
+  const submit = (key: string) => h.client.submit({ requestKey: key, enqueue: true, options: {
+    ...h.options, sessionId: 'native', initialSessionId: undefined,
+    delivery: { ...h.options.delivery!, messageIds: [key], operatorOpenId: 'sender' },
+  } });
+  try {
+    const active = await submit('active');
+    await vi.waitFor(async () => expect((await h.client.snapshot(active.id)).job.queue?.activeTurnId).toBe('current-turn'));
+    const runtime = h.controls.workerRuntimes!.get('pi')!;
+    runtime.canSteerQueue = true;
+    runtime.jobs = await h.client.list();
+    await h.push('waiting');
+    const [before] = h.queue.list('oc_group');
+    expect(before).toMatchObject({ submitting: true });
+    h.pending.cancel('oc_group');
+    expect(h.queue.list('oc_group')).toEqual([before]);
+    await submit('waiting');
+    runtime.jobs = await h.client.list();
+    const items = h.queue.list('oc_group');
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ messageIds: ['waiting'], steerId: expect.any(String) });
+    expect(items[0]?.submitting).toBeUndefined();
+    const elements = queueFooter(items) as Array<{ columns?: Array<{ elements: Array<{ behaviors?: Array<{ value: { cmd: string } }> }> }> }>;
+    expect(elements[1]?.columns?.flatMap(column => column.elements.flatMap(element =>
+      element.behaviors?.map(behavior => behavior.value.cmd) ?? []))).toEqual(['queue.steer', 'queue.remove']);
   } finally { h.finish(); h.pending.cancelAll(); await h.bindings.flush(); }
 });
 it('cancels exactly one waiting message durably, enforces sender/owner access and isolates groups', async () => {

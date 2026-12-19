@@ -3,7 +3,7 @@ import type { LarkChannel } from '@larksuite/channel';
 import type { Controls } from '../commands';
 import type { SessionCatalog } from '../session/catalog';
 import type { PendingQueue } from './pending-queue';
-import { isPersonalWorkgroup } from '../tools/bindings';
+import { isPersonalWorkgroup, type ToolBinding } from '../tools/bindings';
 import { DurableAgentAdapter } from '../worker/adapter';
 import { messageRequestId } from '../worker/identity';
 import { deliveryUuid, type CardPart } from '../card/multipart';
@@ -13,7 +13,7 @@ import { canSteerQueuedJob, isJobWaiting, jobNativeId } from '../worker/protocol
 import {executionBinding} from '../tools/execution-routes';
 import {isWebScope} from '../web/routes';
 
-export interface QueuedMessage { id: string; text: string; senderName: string; createdAtMs: number; messageId?: string; messageIds?:string[]; requestIds?: string[]; steerId?: string }
+export interface QueuedMessage { id: string; text: string; senderName: string; createdAtMs: number; messageId?: string; messageIds?:string[]; requestIds?: string[]; steerId?: string; submitting?: true }
 export interface MessageQueue {
   list(scope: string): QueuedMessage[];
   remove(scope: string, id: string, actor: string): Promise<boolean>;
@@ -25,22 +25,35 @@ export interface MessageQueue {
 export function createMessageQueue(controls: Controls, pending: PendingQueue, catalog?: SessionCatalog): MessageQueue {
   const replies = new Map<string, { scope: string; createdAtMs: number; checkedAtMs: number; binding: string }>();
   const bindingKey = (scope: string) => { const b = executionBinding(controls,scope); return JSON.stringify([b?.toolId, b?.sourceId, b?.nativeId]); };
-  function entries(scope: string) {
+  const supportsSteer = (scope: string, binding: ToolBinding) =>
+    controls.workerRuntimes?.get(binding.toolId)?.canSteerQueue === true && !!binding.nativeId && binding.nativeCreated !== false &&
+    (isWebScope(scope) || isPersonalWorkgroup(scope, binding)) && !controls.auxiliary?.isAuxiliary(scope);
+  function entries(scope: string, includeSubmitting = false) {
     const binding = executionBinding(controls,scope), tool = binding && controls.toolRegistry?.find(binding.toolId);
     if (!binding || (!isWebScope(scope)&&!isPersonalWorkgroup(scope, binding)) || controls.auxiliary?.isAuxiliary(scope) ||
       catalog?.isScopeArchived(scope) || !tool || tool.sourceId !== binding.sourceId) return [];
-    const inbox = controls.workerRuntimes?.get(binding.toolId)?.inbox;
+    const runtime = controls.workerRuntimes?.get(binding.toolId), inbox = runtime?.inbox;
+    const receipts = inbox?.pendingReceipts(scope);
+    if (!receipts?.length) return [];
     const waiting = new Set(pending.snapshot().find(e => e.scope === scope)?.messages.map(messageRequestId));
-    return (inbox?.pendingReceipts(scope) ?? []).filter(e =>
-      (!e.queued || waiting.has(e.requestId))).map(e => ({ ...e, inbox: inbox!,
+    // A steering token can only be issued for a worker-accepted job. Keep
+    // the preview visible during handoff, then replace it with the job row.
+    const showHandoff = includeSubmitting && supportsSteer(scope, binding);
+    const accepted = new Set(showHandoff ? (runtime?.jobs ?? []).flatMap(job => {
+      const delivery = job.options.delivery;
+      return delivery?.scope === scope && delivery.sourceId === binding.sourceId &&
+        delivery.botAppId === controls.profileConfig.accounts.app.id ? delivery.messageIds ?? [] : [];
+    }) : []);
+    return receipts.filter(e =>
+      !accepted.has(e.requestId) && (!e.queued || waiting.has(e.requestId) || showHandoff)).map(e => ({ ...e, inbox: inbox!,
+        submitting: showHandoff && e.queued,
         id: deliveryUuid(JSON.stringify([controls.profileConfig.accounts.app.id, scope, binding.toolId, binding.sourceId, binding.nativeId, e.requestId])) }));
   }
   function workerEntries(scope:string){
     const binding=executionBinding(controls,scope),runtime=binding&&controls.workerRuntimes?.get(binding.toolId),tool=binding&&controls.toolRegistry?.find(binding.toolId);
     if(!binding||!runtime||!tool||tool.sourceId!==binding.sourceId||catalog?.isScopeArchived(scope))return [];
     const jobs = runtime.jobs ?? [];
-    const canSteer = runtime.canSteerQueue && binding.nativeCreated !== false &&
-      (isWebScope(scope) || isPersonalWorkgroup(scope, binding)) && !controls.auxiliary?.isAuxiliary(scope);
+    const canSteer = supportsSteer(scope, binding);
     return jobs.filter(job=>isJobWaiting(job)&&job.options.delivery?.scope===scope&&job.options.delivery.sourceId===binding.sourceId&&job.options.delivery.botAppId===controls.profileConfig.accounts.app.id)
       .map(job=>{
         const messages=runtime.inbox.receipts(scope).filter(r=>job.options.delivery?.messageIds?.includes(messageRequestId(r.message))).map(r=>r.message);
@@ -60,7 +73,8 @@ export function createMessageQueue(controls: Controls, pending: PendingQueue, ca
         .sort((a, b) => b[1].createdAtMs - a[1].createdAtMs || b[0].localeCompare(a[0]));
       return candidates[0]?.[0] === id ? this.list(scope) : [];
     },
-    list: scope => [...entries(scope).map(e => ({ id: e.id, messageId: e.message.messageId, text: e.message.content || '[附件消息]', senderName: e.message.senderName ?? '用户', createdAtMs: Number(e.message.createTime) })),
+    list: scope => [...entries(scope, true).map(e => ({ id: e.id, messageId: e.message.messageId, text: e.message.content || '[附件消息]', senderName: e.message.senderName ?? '用户', createdAtMs: Number(e.message.createTime),
+      ...(e.submitting ? { submitting: true as const } : {}) })),
       ...workerEntries(scope).map(e=>({id:e.id,messageId:e.messages[0]?.messageId,messageIds:e.messages.map(m=>m.messageId),text:e.messages.map(m=>m.content||'[附件消息]').join('\n\n')||'已接收的任务',senderName:[...new Set(e.messages.map(m=>m.senderName??'用户'))].join('、'),createdAtMs:e.job.createdAt,...(e.steerId ? {steerId:e.steerId} : {})}))],
     async steer(scope, id, actor) {
       const entry = workerEntries(scope).find(row => row.steerId === id);
