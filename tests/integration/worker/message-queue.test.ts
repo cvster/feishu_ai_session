@@ -49,9 +49,8 @@ it('adds the card action only to a compatible queued job and restricts it to its
     expect(incoming).toMatchObject({ submitting: true });
     const incomingCard = JSON.stringify(queueFooter([incoming!]));
     expect(incomingCard).toContain('"content":"立即执行"');
-    expect(incomingCard).toContain('"disabled":true');
     expect(incomingCard).toContain('queue.remove');
-    expect(incomingCard).not.toContain('queue.steer');
+    expect(incomingCard).toContain('queue.steer');
     const token = selected!.steerId!;
     expect(JSON.stringify(queueFooter([selected!]))).toContain('"cmd":"queue.steer","arg":"' + token + '"');
     await expect(h.queue.steer!('oc_group', token, 'stranger')).rejects.toThrow('只能立即执行');
@@ -62,11 +61,13 @@ it('adds the card action only to a compatible queued job and restricts it to its
     expect(steer).toHaveBeenCalledOnce();
   } finally { h.finish(); h.pending.cancelAll(); await h.bindings.flush(); }
 });
-it('keeps a submitting preview until the worker publishes both actions without a duplicate receipt row', async () => {
-  const h = await setup(async () => true);
-  const submit = (key: string) => h.client.submit({ requestKey: key, enqueue: true, options: {
+it.each([
+  ['steer', false], ['remove', false], ['steer', true], ['remove', true],
+] as const)('handles an early %s click without affecting other messages (merged=%s)', async (action, merged) => {
+  const steer = vi.fn(async () => true), h = await setup(steer);
+  const submit = (key: string, messageIds = [key]) => h.client.submit({ requestKey: key, enqueue: true, options: {
     ...h.options, sessionId: 'native', initialSessionId: undefined,
-    delivery: { ...h.options.delivery!, messageIds: [key], operatorOpenId: 'sender' },
+    delivery: { ...h.options.delivery!, messageIds, operatorOpenId: 'sender' },
   } });
   try {
     const active = await submit('active');
@@ -76,24 +77,28 @@ it('keeps a submitting preview until the worker publishes both actions without a
     runtime.jobs = await h.client.list();
     await h.push('waiting');
     const [before] = h.queue.list('oc_group');
-    expect(before).toMatchObject({ submitting: true });
-    h.pending.cancel('oc_group');
-    const during = h.queue.list('oc_group');
-    expect(during).toEqual([{ ...before, removeDisabled: true }]);
-    const handoff = JSON.stringify(queueFooter(during));
-    expect(handoff).toContain('"content":"立即执行"');
-    expect(handoff).toContain('"content":"删除"');
-    expect(handoff).not.toContain('queue.remove');
-    expect(handoff).not.toContain('queue.steer');
-    await submit('waiting');
+    expect(before).toMatchObject({ submitting: true, steerId: expect.any(String) });
+    h.pending.cancel('oc_group'); // The bridge handed off the batch and awaits its acknowledgement.
+    expect(h.queue.list('oc_group')).toEqual([before]);
+    const handoff = JSON.stringify(queueFooter([before!]));
+    expect(handoff).toContain('queue.remove');
+    expect(handoff).toContain('queue.steer');
+    const click = action === 'remove' ? h.queue.remove('oc_group', before!.id, 'sender')
+      : h.queue.steer!('oc_group', before!.steerId!, 'sender');
+    const result = click.catch(error => error.message);
+    const queued = await submit('waiting', merged ? ['waiting', 'another'] : ['waiting']);
     runtime.jobs = await h.client.list();
-    const items = h.queue.list('oc_group');
-    expect(items).toHaveLength(1);
-    expect(items[0]).toMatchObject({ messageIds: ['waiting'], steerId: expect.any(String) });
-    expect(items[0]?.submitting).toBeUndefined();
-    const elements = queueFooter(items) as Array<{ columns?: Array<{ elements: Array<{ behaviors?: Array<{ value: { cmd: string } }> }> }> }>;
-    expect(elements[1]?.columns?.flatMap(column => column.elements.flatMap(element =>
-      element.behaviors?.map(behavior => behavior.value.cmd) ?? []))).toEqual(['queue.steer', 'queue.remove']);
+    expect(h.queue.list('oc_group')).toHaveLength(1);
+    if (merged) {
+      expect(await result).toContain('已与其他消息合并');
+      expect((await h.client.snapshot(queued.id)).job.status).toBe('accepted');
+    } else {
+      expect(await result).toBe(true);
+      expect(h.queue.list('oc_group')).toEqual([]);
+      expect((await h.client.snapshot(queued.id)).job.status).toBe(action === 'steer' ? 'completed' : 'interrupted');
+    }
+    expect(steer).toHaveBeenCalledTimes(action === 'steer' && !merged ? 1 : 0);
+    expect(h.stop).not.toHaveBeenCalled();
   } finally { h.finish(); h.pending.cancelAll(); await h.bindings.flush(); }
 });
 it('cancels exactly one waiting message durably, enforces sender/owner access and isolates groups', async () => {

@@ -52,6 +52,9 @@ export class WorkerInbox {
   }
   releaseQueued(scope: string, messages: NormalizedMessage[]): void { for (const message of messages) this.queued.delete(this.key(scope, message)); }
   receipts(scope: string): InboxEntry[] { return structuredClone(Object.values(this.entries).filter(e => e.scope === scope)); }
+  receiptStatus(scope: string, requestId: string): InboxEntry['status'] | undefined {
+    return this.entries[JSON.stringify([scope, requestId])]?.status;
+  }
   pendingReceipts(scope: string) {
     return Object.entries(this.entries).filter(([, entry]) => entry.scope === scope && entry.status === 'pending')
       .map(([key, entry]) => ({ ...structuredClone(entry), requestId: messageRequestId(entry.message), queued: this.queued.has(key) }));

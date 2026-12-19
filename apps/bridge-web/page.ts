@@ -136,9 +136,9 @@ function renderQueue(c){
     }
     if(item.submitting)preview.textContent+=' · 提交中…';
     const button=el('button','删除','danger');
-    const steer=item.steerId||item.submitting?el('button','立即执行'):null,mutations=steer?[button,steer]:[button];
+    const steer=item.steerId?el('button','立即执行'):null,mutations=steer?[button,steer]:[button];
     const queueKey=c.session.id+':'+item.id;
-    const syncActions=()=>{const busy=queueRemoving.has(queueKey);button.disabled=busy||!!item.removeDisabled;if(steer)steer.disabled=busy||!item.steerId;};
+    const syncActions=()=>{for(const action of mutations)action.disabled=queueRemoving.has(queueKey);};
     for(const action of mutations)action.type='button';syncActions();
     button.setAttribute('aria-label','删除排队消息：'+item.text.slice(0,40));
     if(steer)steer.setAttribute('aria-label','立即执行排队消息：'+item.text.slice(0,40));
@@ -150,7 +150,7 @@ function renderQueue(c){
       }catch(e){if(selected===c.session.id)$('message-error').textContent=e.message;}
       finally{queueRemoving.delete(queueKey);lastQueue='';syncActions();}
     };
-    if(!item.removeDisabled)button.onclick=()=>change({id:item.id});
+    button.onclick=()=>change({id:item.id});
     if(steer&&item.steerId)steer.onclick=()=>change({action:'steer',id:item.steerId});
     if(steer)row.append(steer);row.append(button);
   }
