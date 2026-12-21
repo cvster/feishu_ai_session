@@ -6,10 +6,12 @@ export const bridgeWebPage = String.raw`<!doctype html>
   .answer .table-scroll{position:relative;border:0;border-radius:0;overflow:visible}
   .answer .table-scroll table,.answer .table-scroll tbody{display:block;width:100%}
   .answer .table-scroll thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
-  .answer .table-scroll tbody tr{display:flex;flex-wrap:wrap;gap:3px 14px;border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:8px}
+  .answer .table-scroll tbody{padding-inline-start:1.25em}
+  .answer .table-scroll tbody tr{display:list-item;list-style:disc;margin-bottom:12px}
   .answer .table-scroll tbody tr:last-child{margin-bottom:0}
-  .answer .table-scroll tbody td{display:block;min-width:0;max-width:100%;border:0;padding:2px 0;text-align:left!important;overflow-wrap:anywhere}
-  .answer .table-scroll tbody td:first-child{flex-basis:100%;font-size:15px;font-weight:650;color:var(--ink)}
+  .answer .table-scroll tbody td{display:list-item;list-style:circle;min-width:0;border:0;padding:2px 0;margin-inline-start:1.25em;text-align:left!important;overflow-wrap:anywhere}
+  .answer .table-scroll tbody td:first-child{display:block;margin-inline-start:0;font-size:15px;font-weight:650;color:var(--ink)}
+  .answer .table-scroll tbody td::marker{color:var(--muted)}
   .answer .table-scroll tbody td::before{content:attr(data-label) ' ';color:var(--muted);font-size:12px;font-weight:400;margin-inline-end:4px}
 }
 .failed-actions{display:flex;gap:8px;align-items:center;margin-top:8px;flex:none}.failed-actions button{padding:4px 10px;font-size:12px}.queue-row .failed-actions{margin-top:0}
