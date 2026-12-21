@@ -4,12 +4,13 @@ export const bridgeWebPage = String.raw`<!doctype html>
 <style>
 @media(max-width:600px){
   .answer .table-scroll{position:relative;border:0;border-radius:0;overflow:visible}
-  .answer .table-scroll table,.answer .table-scroll tbody,.answer .table-scroll tr{display:block;width:100%}
+  .answer .table-scroll table,.answer .table-scroll tbody{display:block;width:100%}
   .answer .table-scroll thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
-  .answer .table-scroll tbody tr{border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin-bottom:8px}
+  .answer .table-scroll tbody tr{display:flex;flex-wrap:wrap;gap:3px 14px;border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:8px}
   .answer .table-scroll tbody tr:last-child{margin-bottom:0}
-  .answer .table-scroll tbody td{display:block;min-width:0;border:0;padding:3px 0;text-align:left!important;overflow-wrap:anywhere}
-  .answer .table-scroll tbody td::before{content:attr(data-label) '：';color:var(--muted);font-weight:600}
+  .answer .table-scroll tbody td{display:block;min-width:0;max-width:100%;border:0;padding:2px 0;text-align:left!important;overflow-wrap:anywhere}
+  .answer .table-scroll tbody td:first-child{flex-basis:100%;font-size:15px;font-weight:650;color:var(--ink)}
+  .answer .table-scroll tbody td::before{content:attr(data-label) ' ';color:var(--muted);font-size:12px;font-weight:400;margin-inline-end:4px}
 }
 .failed-actions{display:flex;gap:8px;align-items:center;margin-top:8px;flex:none}.failed-actions button{padding:4px 10px;font-size:12px}.queue-row .failed-actions{margin-top:0}
 .diagram{margin:16px 0;padding:12px;border:1px solid var(--line);border-radius:10px;background:#fff;min-width:0}.diagram-preview{display:block;max-width:100%;max-height:640px;margin:0 auto;cursor:zoom-in}.diagram-actions{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin:8px 0;font-size:12px}.diagram-actions button{padding:3px 9px}.diagram details{font-size:12px}.diagram summary{cursor:pointer}.diagram-dialog{width:94vw;height:92dvh;max-width:none;padding:16px}.diagram-toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px}.diagram-canvas{overflow:auto;height:calc(100% - 54px);background:white}.diagram-canvas img{display:block;max-width:none;margin:auto}.diagram-error{font-size:12px;color:var(--muted)}
