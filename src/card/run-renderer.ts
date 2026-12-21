@@ -7,6 +7,7 @@ import { renderColoredRunStatus } from './run-status-render';
 import type { RunControlIcons } from './run-control-icons';
 import type { RunButtonAction } from './run-button-images';
 import { runProgress } from './run-progress';
+import { inlineFeishuTables } from './table-markdown';
 
 export interface RunCardRenderOptions extends RunControlIcons {
   queuedMessages?: QueuedMessage[];
@@ -68,7 +69,7 @@ export function hasFoldedReplyPanel(card: object): boolean {
 
 function replyContent(blocks: Array<{ kind: 'text'; content: string }>, collapseReply: RunCardRenderOptions['collapseReply'], legacySharedFold: boolean): object[] {
   const visible = blocks.filter(block => block.content.trim());
-  const elements = visible.map(block => markdown(block.content));
+  const elements = visible.map(block => markdown(inlineFeishuTables(block.content)));
   if (!visible.length || (!collapseReply && !legacySharedFold)) return elements;
   const content = visible.map(block => block.content.trim()).join('\n\n');
   const length = Array.from(content).length;

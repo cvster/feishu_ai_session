@@ -554,6 +554,8 @@ it('renders rich Markdown and separates answer messages without losing streaming
   const box = h.node('messages'), content = box.children[0];
   expect(box.querySelectorAll('h2').map(n => n.text)).toEqual(['结果']);
   expect(box.querySelectorAll('td').map(n => n.text)).toEqual(['Worker', '正常']);
+  expect(box.querySelectorAll('td').map(n => n.getAttribute('data-label'))).toEqual(['工具', '状态']);
+  expect(box.querySelectorAll('th').map(n => n.getAttribute('scope'))).toEqual(['col', 'col']);
   expect(box.querySelector('.table-scroll')?.getAttribute('tabindex')).toBe('0');
   expect(box.querySelector('ol')?.getAttribute('start')).toBe('3');
   const link = box.querySelector('a')!;
@@ -609,9 +611,9 @@ it('only offers immediate execution on the queue item with a worker steering tok
   const queue = h.node('queued-messages');
   expect(queue.children[1]!.text).toContain('提交中');
   const actions = () => queue.children[1]!.querySelectorAll('button').map(button => [button.text, button.disabled]);
-  expect(actions()).toEqual([['复制', false], ['立即执行', false], ['删除', false]]);
+  expect(actions()).toEqual([['复制', false], ['立即', false], ['删除', false]]);
   expect(queue.children[2]!.querySelectorAll('button').map(button => button.text)).toEqual(['复制', '删除']);
-  const buttons = queue.querySelectorAll('button').filter(button => button.text === '立即执行');
+  const buttons = queue.querySelectorAll('button').filter(button => button.text === '立即');
   expect(buttons).toHaveLength(1);
   const click = buttons[0]!.onclick!(); await h.settle();
   expect(h.requests[1]!.data).toEqual({ action: 'steer', id: a.steerId });

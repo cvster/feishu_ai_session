@@ -28,6 +28,17 @@ interface Element {
 function body(state: typeof initialState, auxiliary = true, auxiliaryPreviousReply = false): Element[] {
   return (renderCard(state, { auxiliary, auxiliaryPreviousReply }) as { body: { elements: Element[] } }).body.elements;
 }
+it('renders a Markdown table as readable rows while keeping an identical fenced example and links intact', () => {
+  const table = '| 项目 | 数量 | 详情 |\n| --- | --- | --- |\n| `a\\|b` | 0 | [查看](https://example.com) |\n| B |  | 完成 |';
+  const code = '```markdown\n' + table + '\n```';
+  const full = code + '\n\n' + table + '\n\n**结论。**';
+  const state = reduce(initialState, { type: 'text', delta: full });
+  const content = body(state, false)[0]?.content;
+  expect(content).toContain(code);
+  expect(content?.slice(code.length)).toMatch(
+    /项目：`a\|b`\n- 数量：0\n- 详情：\[查看\]\(https:\/\/example\.com\)\n\n项目：B\n- 数量：—\n- 详情：完成\n+\*\*结论。\*\*/,
+  );
+});
 it('keeps short commentary and final output inline while excluding thinking and tool details', () => {
   let state = reduce(initialState, { type: 'thinking', delta: 'private source history path' });
   state = reduce(state, { type: 'text', delta: 'Earlier progress update' });

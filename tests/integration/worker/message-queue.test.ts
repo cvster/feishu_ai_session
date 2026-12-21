@@ -48,7 +48,7 @@ it('adds the card action only to a compatible queued job and restricts it to its
     expect(incoming?.messageId).toBe(pending.messageId);
     expect(incoming).toMatchObject({ submitting: true });
     const incomingCard = JSON.stringify(queueFooter([incoming!]));
-    expect(incomingCard).toContain('"content":"立即执行"');
+    expect(incomingCard).toContain('"content":"立即"');
     expect(incomingCard).toContain('queue.remove');
     expect(incomingCard).toContain('queue.steer');
     const token = selected!.steerId!;

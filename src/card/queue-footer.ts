@@ -11,7 +11,7 @@ export function queueFooter(items: QueuedMessage[]): object[] {
   return [{ tag: 'markdown', content: `**排队消息（${items.length}）**`, text_size: 'notation' }, ...items.map(item => {
     const actions = [
       ...(item.steerId ? [{
-        tag: 'button', text: { tag: 'plain_text', content: '立即执行' }, type: 'primary',
+        tag: 'button', text: { tag: 'plain_text', content: '立即' }, type: 'primary',
         behaviors: [{ type: 'callback', value: { cmd: 'queue.steer', arg: item.steerId } }],
       }] : []),
       { tag: 'button', text: { tag: 'plain_text', content: '删除' }, type: 'danger',
