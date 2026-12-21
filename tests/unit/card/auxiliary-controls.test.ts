@@ -36,7 +36,7 @@ it('renders a Markdown table as readable rows while keeping an identical fenced 
   const content = body(state, false)[0]?.content;
   expect(content).toContain(code);
   expect(content?.slice(code.length)).toContain(
-    '**项目**\n\n- **`a|b`**\n  - 数量：0\n  - 状态：完成\n  - 详情：[查看](https://example.com/long/path/)\n- **B**\n  - 数量：—\n  - 状态：正常\n  - 详情：待复核',
+    '- **项目：`a|b`**\n  - 数量：0\n  - 状态：完成\n  - 详情：[查看](https://example.com/long/path/)\n- **项目：B**\n  - 数量：—\n  - 状态：正常\n  - 详情：待复核',
   );
   expect(content).toMatch(/\n+\*\*结论。\*\*$/);
 });

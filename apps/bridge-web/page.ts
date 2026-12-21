@@ -12,7 +12,8 @@ export const bridgeWebPage = String.raw`<!doctype html>
   .answer .table-scroll tbody td{display:list-item;list-style:circle;min-width:0;border:0;padding:2px 0;margin-inline-start:1.25em;text-align:left!important;overflow-wrap:anywhere}
   .answer .table-scroll tbody td:first-child{display:block;margin-inline-start:0;font-size:15px;font-weight:650;color:var(--ink)}
   .answer .table-scroll tbody td::marker{color:var(--muted)}
-  .answer .table-scroll tbody td::before{content:attr(data-label) ' ';color:var(--muted);font-size:12px;font-weight:400;margin-inline-end:4px}
+  .answer .table-scroll tbody td::before{content:attr(data-label) '：';color:var(--muted);font-size:12px;font-weight:400;margin-inline-end:4px}
+  .answer .table-scroll tbody td:first-child::before{color:inherit;font:inherit;margin-inline-end:0}
 }
 .failed-actions{display:flex;gap:8px;align-items:center;margin-top:8px;flex:none}.failed-actions button{padding:4px 10px;font-size:12px}.queue-row .failed-actions{margin-top:0}
 .diagram{margin:16px 0;padding:12px;border:1px solid var(--line);border-radius:10px;background:#fff;min-width:0}.diagram-preview{display:block;max-width:100%;max-height:640px;margin:0 auto;cursor:zoom-in}.diagram-actions{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin:8px 0;font-size:12px}.diagram-actions button{padding:3px 9px}.diagram details{font-size:12px}.diagram summary{cursor:pointer}.diagram-dialog{width:94vw;height:92dvh;max-width:none;padding:16px}.diagram-toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px}.diagram-canvas{overflow:auto;height:calc(100% - 54px);background:white}.diagram-canvas img{display:block;max-width:none;margin:auto}.diagram-error{font-size:12px;color:var(--muted)}

@@ -2,11 +2,10 @@ import { Lexer, type Token, type Tokens } from 'marked';
 
 function formatRows({ header, rows }: Tokens.Table): string {
   const labels = header.map((cell, index) => cell.text || `第 ${index + 1} 列`);
-  const items = rows.map(([title, ...cells]) => [
-    `- **${title?.text || '—'}**`,
+  return rows.map(([title, ...cells]) => [
+    `- **${labels[0]}：${title?.text || '—'}**`,
     ...cells.map((cell, index) => `  - ${labels[index + 1]}：${cell.text || '—'}`),
-  ].join('\n'));
-  return `**${labels[0]}**\n\n${items.join('\n')}`;
+  ].join('\n')).join('\n');
 }
 
 /** Render reply tables as labeled rows that fit within a narrow Feishu card. */
